@@ -42,7 +42,7 @@ RUN mkdir -p /tmp/basler-camera-drivers && \
     tmuxinator \
     python3-pip \
     python3-pytest \
-    ros-${ROS_DISTRO}-libcamera-ros-driver \
+    ros-${ROS_DISTRO}-mrs-libcamera-driver \
     /tmp/basler-camera-drivers/*.deb \
     && rm -rf /tmp/basler-camera-drivers /var/lib/apt/lists/*
 
