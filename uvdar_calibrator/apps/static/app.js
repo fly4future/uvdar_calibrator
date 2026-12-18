@@ -399,7 +399,13 @@ function renderCalibration(s) {
   $("export-button").disabled = !c.calibrated || c.solving;
   const name = $("export-name");
   name.disabled = !c.calibrated;
-  if (!name.value || name.dataset.auto === "1") {
+  // Follow the suggestion until the user types a name; another camera brings
+  // a new suggestion, replacing whatever was typed for the previous one.
+  if (name.dataset.suggested !== c.default_name) {
+    name.dataset.suggested = c.default_name;
+    name.dataset.auto = "1";
+    name.value = c.default_name;
+  } else if (!name.value || name.dataset.auto === "1") {
     setValue(name, c.default_name);
     name.dataset.auto = "1";
   }

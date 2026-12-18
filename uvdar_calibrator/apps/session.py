@@ -425,6 +425,10 @@ class CalibrationSession:
                 self.topic = resolved
                 if camera_id is not None:
                     self.camera_id = camera_id
+                elif changed:
+                    # A bare topic: no camera to name the file after, and
+                    # the previous camera's name would be wrong.
+                    self.camera_id = ""
                 if changed:
                     self._last_frame_t = None
                     self._latest_frame = None

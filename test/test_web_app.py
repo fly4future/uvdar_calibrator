@@ -255,6 +255,10 @@ def test_new_camera_on_the_same_topic_starts_over():
             assert not cal.db, "the previous camera's samples survived"
             assert cal.image_size is None, "the previous camera's image size survived"
             assert session.snapshot()["calibration"]["default_name"] == "calib_results_b.txt"
+
+            # A bare topic has no camera to name the file after: not camera b.
+            session.set_topic("/other/image_raw")
+            assert session.snapshot()["calibration"]["default_name"] == "calib_results.txt"
         finally:
             server.close()
     print("ok: another camera starts a new sample set, even on the same topic; a restart keeps it")
