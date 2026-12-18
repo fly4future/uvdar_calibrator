@@ -269,11 +269,15 @@ function renderView(s) {
   setValue($("fov"), v.hfov);
 }
 
+// Brand colours (style.css has the names): Sky Blue when an axis is covered,
+// Land Orange while it still needs views.
+const BRAND = {
+  black: "#1B1D1A", grey: "#939297", greyText: "#54535A", greyLine: "#D4D4D4",
+  greyBg: "#FDFDFD", sky: "#8EE1EF", skyDark: "#3D727A", orange: "#FF6927", orangeDark: "#BB3E07",
+};
+
 function progressColor(p) {
-  if (p >= 1) return "#2e9e4f";
-  const t = Math.max(0, Math.min(1, p));
-  const mix = (a, b) => Math.round(a + (b - a) * t);
-  return `rgb(${mix(0xd9, 0xe0)}, ${mix(0x53, 0xb6)}, ${mix(0x4f, 0x42)})`;
+  return p >= 1 ? BRAND.sky : BRAND.orange;
 }
 
 function renderReadiness(s) {
@@ -318,10 +322,11 @@ function renderReadiness(s) {
   }
 }
 
+// Along the Sky Blue scale, light (#B0EBF6) to dark (#2C565D): orange is the guide's.
 function skewColor(skew) {
   const t = Math.max(0, Math.min(1, skew));
   const mix = (a, b) => Math.round(a + (b - a) * t);
-  return `rgb(${mix(0x9e, 0xe6)}, ${mix(0xca, 0x55)}, ${mix(0xe1, 0x0d)})`;
+  return `rgb(${mix(0xb0, 0x2c)}, ${mix(0xeb, 0x56)}, ${mix(0xf6, 0x5d)})`;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -341,13 +346,13 @@ function renderCoverage(s) {
   root.dataset.key = key;
   root.textContent = "";
   const x0 = 24, y0 = 16, x1 = 306, y1 = 162;
-  root.appendChild(svg("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0, fill: "#fafbfc", stroke: "#cfd4da" }));
+  root.appendChild(svg("rect", { x: x0, y: y0, width: x1 - x0, height: y1 - y0, fill: BRAND.greyBg, stroke: BRAND.greyLine }));
   for (const f of [1 / 3, 2 / 3]) {
     const x = x0 + f * (x1 - x0), y = y0 + f * (y1 - y0);
-    root.appendChild(svg("line", { x1: x, y1: y0, x2: x, y2: y1, stroke: "#e3e6ea", "stroke-dasharray": "3 3" }));
-    root.appendChild(svg("line", { x1: x0, y1: y, x2: x1, y2: y, stroke: "#e3e6ea", "stroke-dasharray": "3 3" }));
+    root.appendChild(svg("line", { x1: x, y1: y0, x2: x, y2: y1, stroke: BRAND.greyLine, "stroke-dasharray": "3 3" }));
+    root.appendChild(svg("line", { x1: x0, y1: y, x2: x1, y2: y, stroke: BRAND.greyLine, "stroke-dasharray": "3 3" }));
   }
-  const small = { "font-size": 9, fill: "#6a7178" };
+  const small = { "font-size": 9, fill: BRAND.greyText, "font-family": "Geist Mono, monospace" };
   root.appendChild(svg("text", { ...small, x: (x0 + x1) / 2, y: 175, "text-anchor": "middle" }, "left \u2192 right (X)"));
   root.appendChild(svg("text", { ...small, x: 12, y: (y0 + y1) / 2, "text-anchor": "middle",
     transform: `rotate(-90 12 ${(y0 + y1) / 2})` }, "top \u2192 bottom (Y)"));
@@ -358,7 +363,7 @@ function renderCoverage(s) {
   root.appendChild(svg("text", { ...small, x: x1, y: 10, "text-anchor": "end" }, `${s.samples.length} accepted`));
 
   if (!s.samples.length) {
-    root.appendChild(svg("text", { "font-size": 11, fill: "#6a7178", x: (x0 + x1) / 2, y: (y0 + y1) / 2 + 4,
+    root.appendChild(svg("text", { "font-size": 11, fill: BRAND.greyText, x: (x0 + x1) / 2, y: y1 - 12,
       "text-anchor": "middle" }, "No accepted samples yet"));
   }
   s.samples.forEach((sample, i) => {
@@ -368,7 +373,7 @@ function renderCoverage(s) {
     const r = Math.max(3, Math.min(11, 3 + 18 * Math.max(0, sample.size)));
     const selected = s.view.mode === "sample" && s.view.index === i;
     const dot = svg("circle", { cx: x, cy: y, r, fill: skewColor(sample.skew),
-      stroke: selected ? "#1d2125" : "#1f77b4", "stroke-width": selected ? 2.5 : 1 });
+      stroke: selected ? BRAND.black : BRAND.skyDark, "stroke-width": selected ? 2.5 : 1 });
     dot.style.cursor = "pointer";
     dot.appendChild(svg("title", {}, `Sample ${i + 1}`));
     dot.addEventListener("click", () => act("/api/view", { index: i }, { quiet: true }));
@@ -376,8 +381,8 @@ function renderCoverage(s) {
   });
   if (s.guide) {
     const gx = x0 + s.guide.x * (x1 - x0), gy = y0 + s.guide.y * (y1 - y0);
-    root.appendChild(svg("circle", { cx: gx, cy: gy, r: 10, fill: "none", stroke: "#00a6a6", "stroke-width": 3 }));
-    root.appendChild(svg("text", { "font-size": 9, "font-weight": 700, fill: "#008080", x: gx, y: gy - 14,
+    root.appendChild(svg("circle", { cx: gx, cy: gy, r: 10, fill: "none", stroke: BRAND.orange, "stroke-width": 3 }));
+    root.appendChild(svg("text", { "font-size": 9, "font-family": "Geist Mono, monospace", fill: BRAND.orangeDark, x: gx, y: gy - 14,
       "text-anchor": "middle" }, "next"));
   }
 }

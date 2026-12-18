@@ -11,7 +11,7 @@ setup(
         PACKAGE_NAME + ".diagnostics",
         PACKAGE_NAME + ".apps",
     ],
-    package_data={PACKAGE_NAME + ".apps": ["static/*"]},
+    package_data={PACKAGE_NAME + ".apps": ["static/*", "static/fonts/*"]},
     include_package_data=True,
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + PACKAGE_NAME]),

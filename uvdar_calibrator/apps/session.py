@@ -62,6 +62,14 @@ VIEW_SAMPLE = "sample"
 _SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
+# Fly4Future brand colours, as OpenCV BGR: detected points in Sky Blue, the
+# "put the grid here" box in Land Orange, matching the page.
+BRAND_BLACK_BGR = (26, 29, 27)      # Midnight Black #1B1D1A
+BRAND_GREY_BGR = (151, 146, 147)    # Tech Grey #939297
+BRAND_SKY_BGR = (239, 225, 142)     # Sky Blue #8EE1EF
+BRAND_ORANGE_BGR = (39, 105, 255)   # Land Orange #FF6927
+
+
 class SessionError(Exception):
     """An action that cannot be done; the message is shown to the user."""
 
@@ -768,7 +776,8 @@ class CalibrationSession:
         return preview
 
     def _placeholder(self) -> np.ndarray:
-        image = np.full((600, 960, 3), 32, dtype=np.uint8)
+        image = np.empty((600, 960, 3), dtype=np.uint8)
+        image[:] = BRAND_BLACK_BGR
         if not self.topic:
             text = "No camera selected"
         elif self.capturing or self._last_frame_t is None:
@@ -777,7 +786,7 @@ class CalibrationSession:
             text = "Capture paused"
         (w, _h), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 1.2, 2)
         cv2.putText(image, text, ((960 - w) // 2, 310), cv2.FONT_HERSHEY_SIMPLEX,
-                    1.2, (200, 200, 200), 2, cv2.LINE_AA)
+                    1.2, BRAND_GREY_BGR, 2, cv2.LINE_AA)
         return image
 
     @staticmethod
@@ -786,16 +795,16 @@ class CalibrationSession:
             if not np.isfinite(row) or not np.isfinite(col):
                 continue
             center = (int(round(col)), int(round(row)))
-            cv2.circle(preview, center, 5, (0, 0, 255), 1)
+            cv2.circle(preview, center, 5, BRAND_SKY_BGR, 1)
             cv2.putText(preview, str(idx), (center[0] + 5, center[1] - 5),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 0), 1, cv2.LINE_AA)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.35, BRAND_SKY_BGR, 1, cv2.LINE_AA)
 
     @staticmethod
     def _draw_guide(preview: np.ndarray, guide: dict, valid_region) -> np.ndarray:
         """Overlay the "put the grid here" target box on a BGR preview."""
         h, w = preview.shape[:2]
         x0, y0, x1, y1, cx, cy = guide_box_rect(guide, (w, h), valid_region)
-        color = (255, 255, 0)
+        color = BRAND_ORANGE_BGR
         overlay = preview.copy()
         cv2.rectangle(overlay, (x0, y0), (x1, y1), color, 3)
         cv2.line(overlay, (cx - 18, cy), (cx + 18, cy), color, 2)

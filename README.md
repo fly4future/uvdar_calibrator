@@ -105,13 +105,14 @@ From top to bottom:
   capture also pauses while calibrating.
 - **Live image** with the detected LEDs numbered and the **PUT LED GRID HERE** guide.
   **Prev / Next** (or the arrow keys, or a click on a dot in the coverage map) browse
-  the accepted samples, **Delete sample** removes a bad one, **Live** goes back to the
-  camera. **Forward view**, after calibrating; see [Forward view](#forward-view).
+  the accepted samples, **Delete sample** removes a bad one, **↩ Back to live** returns
+  to the camera. **Forward view**, after calibrating; see [Forward view](#forward-view).
 - **Calibration progress**: whether you can calibrate yet and what to do next, and the
   **coverage bars**: how much of the needed range the samples cover, left-right (X),
-  up-down (Y), in size (distance) and in tilt (Skew). Green when full.
+  up-down (Y), in size (distance) and in tilt (Skew). Orange while short, blue when full.
 - **Coverage map**: where the samples are in the image; bigger dots are closer views,
-  orange ones more tilted. The ring marks where the guide wants the next one.
+  darker ones more tilted. The orange ring marks where the guide wants the next one, the
+  same place as the orange box on the image.
 - **CALIBRATE** computes the calibration, from a few seconds to about a minute
   depending on the number of samples and the CPU. Calibrating before the page says
   ready asks for confirmation; treat that result as preliminary. The solve is
