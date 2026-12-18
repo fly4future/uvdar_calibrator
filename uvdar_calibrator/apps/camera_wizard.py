@@ -324,7 +324,7 @@ def _fill_session(path: Path, replacements: Dict[str, str]) -> None:
 
 
 def libcamera_image_topic(suffix: str) -> str:
-    """Topic ``libcamera_ros_driver`` publishes for ``uav_name:=uvdar_calibrator``."""
+    """Topic ``mrs_libcamera_driver`` publishes for ``uav_name:=uvdar_calibrator``."""
     return f"/uvdar_calibrator/rpi_camera_{suffix}/image_raw"
 
 
