@@ -32,6 +32,7 @@ from .ocam_model import (
     findcenter,
     OCamModel,
     recomp_corner_calib,
+    refine_calibration,
     reprojectpoints,
 )
 
@@ -100,6 +101,10 @@ class CalibratorConfig:
     # a real default. Unrelated to min_db_size, which is a *readiness*
     # threshold, not a retention limit.
     max_accepted_samples: Optional[int] = None
+    # Finish the solve with ocam_model.refine_calibration (OCamCalib's
+    # "Calibration Refinement"): nonlinear least squares over the poses and
+    # every intrinsic, which the linear steps only approximate.
+    refine: bool = True
 
 
 class Calibrator:
@@ -134,6 +139,7 @@ class Calibrator:
         self.max_accepted_samples = (
             int(config.max_accepted_samples) if config.max_accepted_samples is not None else None
         )
+        self.refine = bool(config.refine)
 
         self.db: List[Sample] = []
         self.goodenough = False
@@ -381,7 +387,8 @@ class Calibrator:
         Run the OCamCalib solve over self.db and set self.calibrated.
 
         Steps mirror the original workflow: initial calibration -> find
-        center -> optional corner refinement -> final calibration.
+        center -> optional corner refinement -> final calibration ->
+        nonlinear refinement (unless ``refine`` is off).
         """
         if not self.db:
             raise RuntimeError("No accepted samples. Feed images through handle_frame first.")
@@ -458,6 +465,26 @@ class Calibrator:
         )
         print("ss =")
         print(model.ss)
+
+        if self.refine:
+            print("\nStep 6: Nonlinear refinement of poses and intrinsics")
+            try:
+                refined = refine_calibration(
+                    model, RRfin, self.Xt, self.Yt, Xp_abs, Yp_abs, ima_proc
+                )
+            except (RuntimeError, np.linalg.LinAlgError) as exc:
+                print(f"Refinement skipped ({exc}); keeping the linear solution.")
+            else:
+                print(
+                    f"{refined.iterations} iteration(s), RMS residual "
+                    f"{refined.rms_before:.4f} -> {refined.rms_after:.4f} px"
+                )
+                model, RRfin = refined.model, refined.RRfin
+                err, stderr, mse = reprojectpoints(
+                    model, RRfin, ima_proc, self.Xt, self.Yt, Xp_abs, Yp_abs
+                )
+                print(f"ss =\n{model.ss}\ncenter = {model.xc:.4f}, {model.yc:.4f}")
+                print(f"affine c, d, e = {model.c:.6f}, {model.d:.6f}, {model.e:.6f}")
 
         self.last_ocam_model = model
         self.RRfin = RRfin

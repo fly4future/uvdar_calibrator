@@ -11,6 +11,8 @@ setup(
         PACKAGE_NAME + ".diagnostics",
         PACKAGE_NAME + ".apps",
     ],
+    package_data={PACKAGE_NAME + ".apps": ["static/*"]},
+    include_package_data=True,
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + PACKAGE_NAME]),
         ("share/" + PACKAGE_NAME, ["package.xml"]),
@@ -30,7 +32,7 @@ setup(
     ],
     description=(
         "OCamCalib-style omnidirectional camera calibration for UV LED grid "
-        "targets, with a live cameracalibrator node mirroring ROS "
+        "targets, run from a web browser, with a live workflow mirroring ROS "
         "image_pipeline's camera_calibration."
     ),
     license="BSD-3-Clause",
@@ -39,7 +41,7 @@ setup(
     },
     entry_points={
         "console_scripts": [
-            "cameracalibrator = uvdar_calibrator.apps.live_node:main",
+            "cameracalibrator = uvdar_calibrator.apps.web_app:main",
         ],
     },
 )

@@ -11,20 +11,25 @@ checkerboard. The surrounding workflow — how photos become accepted calibratio
 how readiness is judged — mirrors ROS image_pipeline's `camera_calibration` package
 (`Calibrator`/`MonoCalibrator` + `is_good_sample`/`compute_goodenough`).
 
-The code lives in the `uvdar_calibrator/` package. It runs **only in Docker**: the camera
-wizard detects the camera, starts its driver and the live calibration window. There is no
-offline/photo-folder mode and no non-Docker launch path; keep it that way.
+The code lives in the `uvdar_calibrator/` package. It runs **only in Docker**, and the whole
+workflow is a **web app** (`apps/web_app.py`, port 8080): one `docker run` on the robot, then
+camera choice, capture, CALIBRATE, plots and export all happen in a browser -- no monitor,
+keyboard or X forwarding on the robot. There is no offline/photo-folder mode, no non-Docker
+launch path and no desktop GUI; keep it that way.
 
 ## Running it
 
 ```bash
-./docker-dev.sh          # dev image (Dockerfile target `dev`), checkout mounted, builds + starts the wizard
+./docker-dev.sh          # dev image (Dockerfile target `dev`), checkout mounted, builds + starts the web app
 ./docker-dev.sh bash     # shell in the same container
 ```
 
 Production is the default `Dockerfile` stage, published to
 `ghcr.io/fly4future/uvdar_calibrator` (see README). Both stages share every layer up to
 the calibrator source, so keep slow, rarely changing steps above the `base` stage's end.
+
+Both images start `config/start.sh` (sources ROS, runs `python3 -m
+uvdar_calibrator.apps.web_app` from the source tree); `test_camera_wizard.py` pins that.
 
 Tests are plain scripts (each has a `__main__`), run inside the dev container — the live
 ones need `rclpy`/`cv_bridge`:
@@ -35,8 +40,10 @@ for t in test/test_*.py; do python3 "$t" || break; done
 ```
 
 `test/test_live_endtoend.py` replays `example_images/` through `test/replay_publisher.py`
-into the real subscriber and consumer thread (no GUI). The GUI tests need a display and
-skip without one.
+into the real subscriber and consumer thread. `test/test_web_app.py` drives the real HTTP
+server, session and solver without ROS (frames pushed into the session's queues) through
+the whole flow; it, and everything but the two live tests, also runs on a host with just
+numpy/OpenCV/matplotlib.
 
 ## Architecture
 
@@ -50,12 +57,15 @@ uvdar_calibrator/
 │   ├── coverage.py           # get_parameters/is_good_sample/compute_goodenough (+ bin-based hint report)
 │   └── calibrator.py         # Calibrator engine: db/goodenough/handle_frame/cal_fromcorners/export
 ├── diagnostics/
-│   ├── plots.py              # matplotlib diagnostics: build figures, never show them
-│   └── plot_window.py        # one Tk window, one tab per figure (the only Tk outside apps/)
+│   ├── plots.py              # matplotlib diagnostics: build figures, never show them (PNG for the web)
+│   └── descriptions.py       # per-plot text in plain words; usage advice only as the OCamCalib tutorial gives it
 └── apps/
-    ├── gui.py                 # Tkinter LiveCalibrationApp: live preview, range bars, CALIBRATE/SAVE
-    ├── live_node.py            # ROS 2 node + argparse (cameracalibrator console_script)
-    └── camera_wizard.py        # camera detection + config/tmux setup (the Docker entry point)
+    ├── frames.py              # BufferQueue + FrameConsumerThread (ROS-free frame plumbing)
+    ├── session.py             # CalibrationSession: all live state + actions + image rendering
+    ├── web_app.py             # HTTP server, zenoh router, camera manager, argparse (Docker entry point)
+    ├── static/                # the page: index.html, app.js, style.css (no build step, no CDN)
+    ├── live_node.py           # ROS 2 image subscriber node + spin thread
+    └── camera_wizard.py       # camera detection, config templating, driver tmux session
 ```
 
 ### The engine (`engine/calibrator.Calibrator`)
@@ -79,7 +89,8 @@ The direct analogue of ROS's `MonoCalibrator`. One photo == one "frame":
 - `cal_fromcorners()` assembles `Xt/Yt/Xp_abs/Yp_abs` from the accepted `db` only and runs the
   OCamCalib solve: initial `calibrate()` → `findcenter()` (OCamCalib's 9-round grid search;
   a coarser "fast" search was removed after it showed ~50% more reprojection error) →
-  optional `recomp_corner_calib` → final `calibrate()` + `reprojectpoints()`.
+  optional `recomp_corner_calib` → final `calibrate()` → `refine_calibration()` (on by
+  default, `CalibratorConfig.refine` / `--no-refine`) → `reprojectpoints()`.
 - `Calibrator.board` is a property: assigning a new `LedGridBoard` rebuilds `Xt`/`Yt` and
   marks a solved model stale. `assemble()` raises a clear error when a sample's point count
   differs from the board's, instead of letting the solver fail later with a numpy broadcast
@@ -87,7 +98,7 @@ The direct analogue of ROS's `MonoCalibrator`. One photo == one "frame":
   rebuilding `Xt`/`Yt` at a call site.
 - `export_txt()` writes `calib_results.txt` (OCamCalib text format, computing `invpol` via
   `findinvpoly`) and returns the path. It takes either an `output_dir` or a full
-  `path` (the GUI asks the user via `asksaveasfilename`). `.npz`/`.mat` output was removed
+  `path` (the web app passes `<output_dir>/<name from the page>`). `.npz`/`.mat` output was removed
   — the text file is the only artifact, and that removed the package's only scipy use.
 
 The tuning constants in `engine/coverage.py` (`DEFAULT_SAMPLE_THRESHOLD = 0.30`, in units of
@@ -95,8 +106,8 @@ target spans — not raw parameter units,
 `DEFAULT_PARAM_RANGES = (0.6, 0.6, 0.3, 0.45)`, `DEFAULT_MIN_DB_SIZE = 20`) started as ROS
 camera_calibration defaults but have been retuned for this smaller/farther-captured UV grid —
 see the note at their definition. They are overridable per-run through `CalibratorConfig`, the
-`--sample_threshold` / `--param_ranges` / `--min_db_size` flags of the live node
-(the GUI does not show them).
+`--sample_threshold` / `--param_ranges` / `--min_db_size` flags of the web app
+(the page does not show them).
 
 ### The solver (`engine/ocam_model.py`)
 
@@ -108,6 +119,24 @@ adding code that walks `ima_proc` — mixing 0- and 1-based indices here is the 
 silently corrupt results. `taylor_order` default is 4; `min_order` is hardcoded to 4 in
 `omni_find_parameters_fun`.
 
+`refine_calibration` is OCamCalib's "Calibration Refinement" (`optimizefunction.m`): Levenberg–
+Marquardt over every board pose, the center, the affine terms and `ss` (linear term held at 0),
+minimizing the reprojection error through `world2cam`. It is joint rather than alternating like
+the MATLAB, whose loop never runs a second pass (it compares an `MSE_new` it never updates).
+It ties `e` to `d`: only `d + e` is observable, since `d - e` is a turn of the camera about its
+axis that the poses absorb. It lands on the same optimum as scipy's LM; on synthetic rigs
+it brings the linear pipeline's error against the true camera from ~2 px to ~0.5 px (center
+~2 px → ~0.4 px), see `test/test_refinement.py`. The page's error therefore uses the refined
+poses, and `reprojectpoints` goes through the affine terms (as `reprojectpoints_adv.m` does).
+
+The linear solves use `pinv` with `PINV_RCOND = 1e-15` (numpy's default, pinned). Their systems
+have condition numbers around 1e12; MATLAB's default cutoff drops a needed singular value, and
+with it the original toolbox lands ~3 px off-center at 8.8 px error on `example_images/`. Do
+not loosen it. Everything else was cross-checked against the original `.m` files in Octave on
+the same samples: center within 0.003 px, `ss` to 4–5 digits, error 0.22516 vs 0.22515 px.
+Coordinates stay 0-based end to end; MATLAB adds 1 at detection and subtracts it at export,
+which nets out to the same file.
+
 `recomp_corner_calib` (off by default) deliberately refines from the
 *measured* UV points, not from model-reprojected points — an earlier version used model
 projections as the refinement seed, which could drive reprojection error to exactly 0 because
@@ -117,7 +146,7 @@ model" invariant if touching this function.
 ### Detection (`engine/detection.py`)
 
 `get_corners(img, board, pattern)` returns `(ok, corners, board)` like ROS. `pattern`
-(`CalibratorConfig.pattern`, `--pattern`, the GUI's Target toggle) selects one
+(`CalibratorConfig.pattern`, `--pattern`, the page's Target toggle) selects one
 detector; there is no fallback chain:
 
 - `"led"` (default): OpenCV `findCirclesGrid` (symmetric grid, both orientations) with a
@@ -154,45 +183,54 @@ Both layers share one coordinate frame: `get_parameters`/`sample_metric` reduce 
 coordinates *relative to the camera's usable region* — the full frame, or the fisheye's
 valid circle when `fov_radius_frac` is set. Anything that draws those coordinates back
 onto the image must undo the same mapping (`coverage.normalized_to_pixel` /
-`coverage.normalized_length_scale`, used by `gui.guide_box_rect`); scaling them by the
+`coverage.normalized_length_scale`, used by `session.guide_box_rect`); scaling them by the
 raw image size instead puts the "put the grid here" box on the wrong spot — up to 15% of
 the image width off on a lens with an FOV radius fraction.
 
-### GUI (`apps/gui.py`)
+### Web app (`apps/session.py`, `apps/web_app.py`, `apps/static/`)
 
-One class, `LiveCalibrationApp`, that reuses the engine directly — change pipeline
-behavior in `Calibrator`/`coverage`, not in the GUI. It drains two queues from
-`live_node`: an unthrottled preview queue for the image and a throttled result queue for
-accept/reject. The four X/Y/Size/Skew range bars
-mirror ROS's `redraw_monocular` bars. X/Y show the span the accepted samples cover; Size and
-Skew are scored against a target, so they fill by progress instead. Green at full progress.
-CALIBRATE is driven by `goodenough` (with an explicit confirm-to-override
-when not ready); Show plots and Export calibration by `calibrated`. Everything is on the
-main window -- grid size/spacing, Target and Mirror image in the second row, all applied
-to the running session; there is no settings dialog or hidden dev mode. The sample log is
-built from each `FrameResult` (not its `reason` string) and collapses repeated "no grid" /
-"too similar" lines into one counted line, since a live stream produces one per frame.
+`CalibrationSession` is the former Tk `LiveCalibrationApp` without widgets: it owns the
+frame queues and the consumer thread, keeps the frame counters (events go to stdout, i.e. `docker logs`), computes readiness
+text, bars and coverage data (`snapshot()` -> the JSON the page polls every 0.5 s), and
+renders the image (`render()`/`render_jpeg()`: detected points + guide box on the live frame
+or a browsed sample, optionally through the forward view). Every user action is a method
+that does what it says or raises `SessionError` (message shown in the browser;
+`ConfirmationRequired` -> HTTP 409, the page asks and resends with `force`). Change
+pipeline behavior in `Calibrator`/`coverage`/`CalibrationSession`, never in `web_app.py` or
+the JS -- the HTTP layer only maps requests to session calls, and the page only draws
+`snapshot()`.
 
-The LED-grid row is editable: X/Y counts and pitch are applied
-to the running `Calibrator` on commit (Enter, focus-out, or a spinbox arrow). A count
-change swaps the board and *drops* the accepted samples, because they index the old
-point grid; a pitch-only change keeps them and just marks the solved model stale. The
-`Calibrator.board` setter rebuilds `Xt`/`Yt`, so the solver always uses the new grid
-(assigning the board without rebuilding them yields a shape-mismatch broadcast error at
-CALIBRATE). The consumer is paused and its queues are drained around a count change so a
-frame detected with the old board cannot land after the clear.
-`test/test_runtime_board.py` covers both paths, the world-point rebuild, and the revert on
-invalid input.
+Threads and locks: the consumer runs `handle_frame` under its `handle_lock`; two pumps drain
+the preview queue (newest frame, fps) and the result queue (counters, live outcome); HTTP handlers
+call actions from their own threads. Session state is under `session._lock`. When both are
+needed, **`consumer.handle_lock` is always taken first** (`_capture_paused`, `delete_sample`,
+`plots`) -- never call something that takes `handle_lock` while holding `_lock`, or two
+concurrent requests can deadlock. Anything that changes what a frame is detected against
+(grid count, target, mirror, topic) runs inside `_capture_paused()` and drops the samples,
+so a frame detected under the old settings cannot land after the clear. Dropping samples
+also resets `Calibrator.image_size` (a new topic may be another resolution). The solve runs
+on a background thread with capture paused; mutating actions are refused while `solving`.
 
-The on-image **"put the grid here" box** (`gui.guide_box_rect` + `_draw_position_guide_on_image`)
+The image goes to the browser as MJPEG (`/stream.mjpg`): each view change bumps a version,
+`render_jpeg()` caches one JPEG per version (several browsers cost one render), and each
+connection sends at most `--stream_fps` frames, skipping frames a slow link cannot take.
+Plots are rendered to PNG once per calibration. Export writes `<output_dir>/<name>.txt`
+(name restricted to `[A-Za-z0-9._-]`) and the page then downloads it from `/files/<name>`.
+The page loads no external assets, since the robot may be offline.
+
+`web_app.main` sets `RMW_IMPLEMENTATION=rmw_zenoh_cpp`, starts `rmw_zenohd` itself
+(`--no-router` to skip), brings up rclpy in-process (failures are shown on the page, the
+server keeps running), then starts the camera in the background if the choice is unique
+(`--camera`/`--device`, or `--topic` to skip drivers entirely).
+
+The on-image **"put the grid here" box** (`session.guide_box_rect` + `_draw_guide`)
 marks the frame cell the next photo should go into. It is drawn on the live preview and the
-sample view from the same guide the sidebar text and the
-coverage graph use, so the three cannot disagree. `test/test_guide_overlay.py` pins the
-geometry down (full-frame placement unchanged; circle-normalized placement lands in the cell
-it names).
+sample view from the same guide the readiness text and the coverage map use, so the three
+cannot disagree. `test/test_guide_overlay.py` pins the geometry down (full-frame placement
+unchanged; circle-normalized placement lands in the cell it names).
 
-The **`Forward view (undistorted)`** checkbox (enabled only once calibrated) remaps the live
-preview through `ocam_model.build_forward_view_maps` — a rectilinear/pinhole rendering of the
+The **Forward view** checkbox (enabled only once calibrated) remaps the image through
+`ocam_model.build_forward_view_maps` — a rectilinear/pinhole rendering of the
 solved model. It is a *sanity check on the calibration*: the fisheye bows straight world lines,
 and a correct model straightens them, so the LED grid should look like a clean perspective
 rectangle rather than a barrel-bowed one. `test/test_forward_view.py` pins that down
@@ -207,27 +245,26 @@ projection, which would not straighten lines and so would not serve the check.
 
 ### Camera setup (`apps/camera_wizard.py`)
 
-The Docker images' entry point (`python3 -m uvdar_calibrator.apps.camera_wizard`, run from
-the source tree so it finds `config/` on its own). It finds
-the attached camera, fills the templates under `config/<type>/`, and starts
-`config/run-tmux.sh`. The templates remain the **source of truth** for driver
-parameters, FOV/mirroring and everything else that is a property of the rig;
-the wizard only writes what a template cannot know (serial number, device-tree
-path, topic suffix).
+A library for the web app (plus `--list` on the command line). It finds the attached
+cameras, fills the templates under `config/<type>/`, and starts the driver in a detached
+tmuxinator session (socket `f4f`, session `uvdar_calibrator`, run from `config/`) whose pane
+output the page shows as "Driver logs". The session files run **only the driver**: the
+zenoh router and the calibrator belong to the web app. The templates remain the **source
+of truth** for driver parameters and everything else that is a property of the rig; the
+code only writes what a template cannot know (serial number, device-tree path, topic
+suffix).
 
 Detection identifies a *device and its driver*, never the lens, and it is
-conservative on purpose: exactly one camera is used without a prompt; several
-of one family or several families require `--device`/`--camera` (or an
-interactive answer); with `--yes` it fails instead of guessing. A wrongly
-configured camera calibrates silently, so an explicit `--device` is also
-allowed to name an undetected camera (e.g. a GigE Basler not visible without
-host networking); `kind_for_device` lets a *detected* identifier pick the
-family when `--camera` is `auto`. `detect_cameras` takes its sysfs root, device-tree prefix and
-Basler enumerator as arguments so tests never need real hardware; the
-libcamera probe keeps the sysfs `i2c ∩ media` heuristic and falls back to all
-device-tree nodes when nothing pairs up. `test/test_camera_wizard.py` checks
-the probe, the selection rules and that generated configs still match the
-templates (including placeholder substitution).
+conservative on purpose: `choose_camera` returns a camera only when the choice is unique
+(exactly one detected, or named with `--device`); otherwise the page lists them and the
+user picks. A wrongly configured camera calibrates silently, so an explicit identifier
+may also name an undetected camera (e.g. a GigE Basler not visible without host
+networking); `kind_for_device` lets a *detected* identifier pick the family when the type
+is `auto`. `detect_cameras` takes its sysfs root, device-tree prefix and Basler enumerator
+as arguments so tests never need real hardware; the libcamera probe keeps the sysfs
+`i2c ∩ media` heuristic and falls back to all device-tree nodes when nothing pairs up.
+`test/test_camera_wizard.py` checks the probe, the selection rules and that generated
+configs still match the templates (including placeholder substitution).
 
 Note `n_sq_x`/`n_sq_y` in the board config are unrelated to the camera side
 configs `config/<camera>/`; don't confuse the two directories.
@@ -249,7 +286,7 @@ configs `config/<camera>/`; don't confuse the two directories.
   pairing. `Calibrator.cal_fromcorners`'s initial guess is correctly `xc=height/2.0,
   yc=width/2.0`, not the other way around; this has been verified by tracing the pairing through
   every solver function that reads it.
-- **Mirroring the live input** (on by default: `--mirror`/`--no-mirror`, or the GUI's "Mirror image" switch)
+- **Mirroring the live input** (on by default: `--mirror`/`--no-mirror`, or the page's "Mirror image" switch)
   flips the frame in `live_node.mkgray`, *before* it reaches either queue, so the preview, the
   detection, the coverage advice and the saved model all describe the same (mirrored) view.
   The detector labels the grid in image order, so a mirrored frame reads the board with the

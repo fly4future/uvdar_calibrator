@@ -5,10 +5,8 @@ Each detector must find its own target and nothing else, in the same point
 order, and switching targets in a live session must drop the old samples.
 """
 
-import queue
-import sys
-import threading
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -74,52 +72,24 @@ def test_led_images_are_not_checkerboards():
 
 
 def test_switching_the_target_drops_samples():
-    import tkinter as tk
-
-    from uvdar_calibrator.apps.gui import LiveCalibrationApp
+    from uvdar_calibrator.apps.session import CalibrationSession
     from uvdar_calibrator.engine.calibrator import Calibrator, CalibratorConfig, Sample
 
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        print(f"ok: target switch (skipped: no display -- {exc})")
-        return
-
-    class _StubConsumer:
-        def __init__(self):
-            self.capturing = threading.Event()
-            self.capturing.set()
-            self.handle_lock = threading.Lock()
-
-        def wait_until_idle(self):
-            pass
-
-    root.withdraw()
     calibrator = Calibrator(BOARD, CalibratorConfig())
     calibrator.image_size = (960, 600)
-    try:
-        app = LiveCalibrationApp(
-            root,
-            calibrator=calibrator,
-            result_queue=queue.Queue(),
-            preview_queue=queue.Queue(),
-            consumer=_StubConsumer(),
-            subscribe_fn=lambda topic: topic,
-        )
-        calibrator.db.append(Sample(
-            params=[0.3, 0.3, 0.2, 0.0],
-            image=np.zeros((600, 960), dtype=np.uint8),
-            corners=np.zeros((BOARD.n_points, 2)),
-            image_path="synthetic",
-        ))
+    session = CalibrationSession(calibrator)
+    session.consumer.capturing.set()
+    calibrator.db.append(Sample(
+        params=[0.3, 0.3, 0.2, 0.0],
+        image=np.zeros((600, 960), dtype=np.uint8),
+        corners=np.zeros((BOARD.n_points, 2)),
+        image_path="synthetic",
+    ))
 
-        app.pattern.set(PATTERN_CHESSBOARD)
-        app._on_pattern_changed()
-        assert calibrator.pattern == PATTERN_CHESSBOARD
-        assert not calibrator.db, "samples of the old target survived"
-        assert app.consumer.capturing.is_set(), "capture was not resumed"
-    finally:
-        root.destroy()
+    session.set_pattern(PATTERN_CHESSBOARD)
+    assert calibrator.pattern == PATTERN_CHESSBOARD
+    assert not calibrator.db, "samples of the old target survived"
+    assert session.consumer.capturing.is_set(), "capture was not resumed"
     print("ok: switching the target drops the old samples")
 
 

@@ -5,7 +5,7 @@ cannot reach the failure modes that only exist once ROS is in the loop: a QoS
 mismatch (frames silently never arrive), a broken Image->ndarray conversion, or
 frames that reach the queue but never become accepted samples. This drives the
 real ``CalibrationSubscriberNode`` and ``FrameConsumerThread`` -- everything
-``cameracalibrator`` runs except the Tkinter window.
+the web app runs except the HTTP layer (see test_web_app.py for that).
 
 Run: PYTHONPATH=.:$PYTHONPATH python test/test_live_endtoend.py
 """

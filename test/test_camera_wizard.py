@@ -197,24 +197,20 @@ def test_generated_configs_match_the_templates():
         assert not _PLACEHOLDER.search(session_text), session_text
         assert "suffix:=down" in session_text
         assert prepared.topic == "/uvdar_calibrator/rpi_camera_down/image_raw"
-        assert f"image:={prepared.topic}" in session_text
         assert prepared.driver_config == cfg_dir / "camera_custom_config.yaml"
         assert prepared.calib_config == cfg_dir / "camera_calib.yaml"
-        assert "--camera_id \"/soc/i2c@80000/sensor@36\"" in session_text
 
         bas = cw.CameraDevice("basler", "12345678", "12345678 acA1300")
         prepared = cw.prepare_basler(repo / "config", bas)
         session_text = prepared.session.read_text()
         camera = prepared.driver_config.read_text()
         assert prepared.topic == "/uvdar_calibrator/camera/image_raw"
-        assert f"image:={prepared.topic}" in session_text
 
         assert re.search(r'^\s*device_user_id: ""$', camera, re.MULTILINE), camera
         assert re.search(
             r'^\s*device_serial_number: "12345678"(?:\s+#.*)?$', camera, re.MULTILINE
         ), camera
         assert not _PLACEHOLDER.search(session_text), session_text
-        assert "12345678" in session_text
 
         # Re-running resets the generated file from the template instead of
         # mutating yesterday's values.
@@ -224,38 +220,51 @@ def test_generated_configs_match_the_templates():
     print("ok: configs are regenerated from the templates and fully filled")
 
 
-def test_main_hands_off_and_refuses_ambiguity():
-    """--yes must never prompt: one camera configures, two abort with advice."""
-    two = {"basler": cw.Detection("basler", [
-        cw.CameraDevice("basler", "1", "1 acA1300"),
-        cw.CameraDevice("basler", "2", "2 acA1300"),
-    ])}
+def test_choose_camera_refuses_ambiguity():
+    """One camera is chosen without asking; two need an explicit device."""
+    two = {
+        "libcamera": cw.Detection("libcamera", []),
+        "basler": cw.Detection("basler", [
+            cw.CameraDevice("basler", "1", "1 acA1300"),
+            cw.CameraDevice("basler", "2", "2 acA1300"),
+        ]),
+    }
+    device, error = cw.choose_camera(two)
+    assert device is None and "--device" in error, (device, error)
+
+    # Naming one of the two is enough; the family is inferred from it.
+    device, error = cw.choose_camera(two, device="2")
+    assert error is None and device == two["basler"].devices[1], (device, error)
+
+    one = {"libcamera": cw.Detection("libcamera", []), "basler": cw.Detection(
+        "basler", [cw.CameraDevice("basler", "7", "7 acA1300")])}
+    device, error = cw.choose_camera(one)
+    assert error is None and device.identifier == "7", (device, error)
+
+    none = {"libcamera": cw.Detection("libcamera", []), "basler": cw.Detection("basler", [])}
+    device, error = cw.choose_camera(none)
+    assert device is None and "no cameras" in error, error
+
+    # An explicit, undetected camera can still be configured.
+    device, error = cw.choose_camera(none, camera="basler", device="99")
+    assert error is None and device.identifier == "99", (device, error)
+    print("ok: a single camera is chosen, a crowd needs an explicit device")
+
+
+def test_prepared_session_runs_only_the_driver():
+    """The web app runs the calibrator and the router; the session only the driver."""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         shutil.copytree(_REPO_ROOT / "config", repo / "config")
-
-        original = cw.detect_cameras
-        cw.detect_cameras = lambda **kwargs: two
-        try:
-            rc, out, err = _quiet(
-                cw.main, ["--yes", "--no-launch", "--repo-root", str(repo)]
-            )
-            assert rc == 1, rc
-            assert "--device" in err and "Camera: " not in out, (out, err)
-            assert not (repo / "config" / "basler" / "camera.yaml").exists()
-
-            # Naming one of the two is enough; the family is inferred from it.
-            rc, out, err = _quiet(
-                cw.main,
-                ["--yes", "--no-launch", "--device", "2", "--repo-root", str(repo)],
-            )
-            assert rc == 0, (rc, err)
-            assert "Camera: basler 2" in out, out
-            camera = (repo / "config" / "basler" / "camera.yaml").read_text()
-            assert 'device_serial_number: "2"' in camera, camera
-        finally:
-            cw.detect_cameras = original  # noqa: B010
-    print("ok: --yes auto-configures a single named camera and refuses a crowd")
+        for device in (
+            cw.CameraDevice("basler", "40123456", "40123456"),
+            cw.CameraDevice("libcamera", "/soc/i2c@80000/sensor@36", "x"),
+        ):
+            prepared = cw.prepare_camera(repo / "config", device, suffix="front")
+            session = prepared.session.read_text()
+            assert not _PLACEHOLDER.search(session), session
+            assert "cameracalibrator" not in session and "rmw_zenohd" not in session, session
+    print("ok: the driver sessions start only the camera driver")
 
 
 def test_list_is_a_pure_query():
@@ -263,7 +272,7 @@ def test_list_is_a_pure_query():
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["SYSFS_ROOT"] = str(Path(tmp) / "empty-sys")
         try:
-            rc, out, err = _quiet(cw.main, ["--list", "--repo-root", tmp])
+            rc, out, err = _quiet(cw.main, ["--list"])
         finally:
             del os.environ["SYSFS_ROOT"]
         assert rc == 0, (rc, err)
@@ -272,20 +281,20 @@ def test_list_is_a_pure_query():
     print("ok: --list only reports")
 
 
-def test_docker_images_start_the_wizard():
-    """Both Docker images must start the Python wizard, not a script of their own.
+def test_docker_images_start_the_web_app():
+    """Both Docker images must start the web app through config/start.sh.
 
-    A merge once brought back an old bash wizard as the entry point: the image
-    stopped detecting cameras and libcamera sessions kept literal
-    __DRIVER_SUFFIX__/__DRIVER_IMAGE_TOPIC__ values, so no images ever reached
-    the GUI. Nothing failed loudly, so pin the hand-off down here.
+    A merge once brought back an old entry point: the image stopped detecting
+    cameras and nothing failed loudly, so pin the hand-off down here.
     """
     dockerfile = (_REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     cmds = [line for line in dockerfile.splitlines() if line.startswith("CMD ")]
     assert len(cmds) == 2, cmds
     for cmd in cmds:
-        assert "uvdar_calibrator.apps.camera_wizard" in cmd, cmd
-    print("ok: both docker images start the wizard")
+        assert "config/start.sh" in cmd, cmd
+    start = (_REPO_ROOT / "config" / "start.sh").read_text(encoding="utf-8")
+    assert "uvdar_calibrator.apps.web_app" in start, start
+    print("ok: both docker images start the web app")
 
 
 if __name__ == "__main__":
@@ -294,7 +303,8 @@ if __name__ == "__main__":
     test_basler_listing_never_raises()
     test_selection_prefers_unambiguous_answers()
     test_generated_configs_match_the_templates()
-    test_main_hands_off_and_refuses_ambiguity()
+    test_choose_camera_refuses_ambiguity()
+    test_prepared_session_runs_only_the_driver()
     test_list_is_a_pure_query()
-    test_docker_images_start_the_wizard()
+    test_docker_images_start_the_web_app()
     print("all checks passed")

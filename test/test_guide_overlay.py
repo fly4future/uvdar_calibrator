@@ -20,7 +20,7 @@ import numpy as np  # noqa: E402
 
 from uvdar_calibrator.engine import coverage  # noqa: E402
 from uvdar_calibrator.engine.board import LedGridBoard  # noqa: E402
-from uvdar_calibrator.apps.gui import guide_box_rect  # noqa: E402
+from uvdar_calibrator.apps.session import guide_box_rect  # noqa: E402
 
 IMAGE_SIZE = (960, 600)
 GUIDE = {"x": 0.835, "y": 0.165, "size": 0.34, "text": "put the grid in the top-right"}
@@ -109,41 +109,12 @@ def test_circle_region_box_follows_the_cells():
 
 def test_sample_view_draws_the_guide():
     """Browsing accepted samples shows the box, not only the live preview."""
-    try:
-        import tkinter as tk
-    except Exception:
-        print("ok: sample view draws the guide (skipped: no tkinter)")
-        return
-
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        print(f"ok: sample view draws the guide (skipped: no display -- {exc})")
-        return
-
-    import queue
-    import threading
-
-    from uvdar_calibrator.apps.gui import LiveCalibrationApp
+    from uvdar_calibrator.apps.session import CalibrationSession
     from uvdar_calibrator.engine.calibrator import Calibrator, CalibratorConfig, Sample
 
-    class _StubConsumer:
-        capturing = threading.Event()
-
-        def wait_until_idle(self):
-            pass
-
-    root.withdraw()
     board = LedGridBoard(n_sq_x=6, n_sq_y=4, spacing_mm=50.0)
     cal = Calibrator(board, CalibratorConfig())
-    app = LiveCalibrationApp(
-        root,
-        calibrator=cal,
-        result_queue=queue.Queue(),
-        preview_queue=queue.Queue(),
-        consumer=_StubConsumer(),
-        subscribe_fn=lambda topic: topic,
-    )
+    session = CalibrationSession(cal)
     cal.image_size = IMAGE_SIZE
     corners = _synthetic_corners(board, cx_px=300.0, cy_px=200.0)
     cal.db.append(Sample(
@@ -153,17 +124,20 @@ def test_sample_view_draws_the_guide():
         image_path="synthetic",
         metric=cal._build_metric(corners, "synthetic"),
     ))
-    app._guide_db_len = -1
+    session.set_view(mode="sample", index=0)
 
     calls = []
-    app._render_frame = lambda *a, **kw: calls.append(kw)
-    app._show_current_sample()
-    root.destroy()
+    original = session._draw_guide
 
-    assert len(calls) == 1, f"expected one render, got {len(calls)}"
-    assert calls[0].get("show_guidance") is True, (
-        "the sample view must draw the guide box"
-    )
+    def _recording(preview, guide, valid_region):
+        calls.append(guide)
+        return original(preview, guide, valid_region)
+
+    session._draw_guide = _recording
+    image = session.render()
+
+    assert len(calls) == 1, f"expected the guide drawn once, got {len(calls)}"
+    assert image.shape[:2] == (IMAGE_SIZE[1], IMAGE_SIZE[0]), image.shape
     print("ok: sample view draws the guide")
 
 

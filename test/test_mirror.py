@@ -17,9 +17,7 @@ Run: python3 test/test_mirror.py
 from pathlib import Path
 import contextlib
 import io
-import queue
 import sys
-import threading
 
 import numpy as np
 
@@ -227,46 +225,25 @@ def _forward_view_collinearity(calibrator, model):
     return float(np.mean(residuals))
 
 
-class _StubConsumer:
-    """The bits of FrameConsumerThread the GUI actually touches."""
-
-    def __init__(self):
-        self.capturing = threading.Event()
-        self.capturing.set()
-        self.raw_queue = queue.Queue()
-
-    def wait_until_idle(self):
-        pass
-
-
 def test_live_toggle_switches_orientation_and_drops_old_samples():
     """Flipping mid-session must not leave two orientations in one solve."""
-    try:
-        import tkinter as tk
-    except Exception:
-        print("ok: live mirror toggle (skipped: no tkinter)")
-        return
+    from uvdar_calibrator.apps.session import CalibrationSession
 
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        print(f"ok: live mirror toggle (skipped: no display -- {exc})")
-        return
+    class _Source:
+        def __init__(self):
+            self.calls = []
 
-    from uvdar_calibrator.apps.gui import LiveCalibrationApp
+        def subscribe(self, topic):
+            return topic
 
-    root.withdraw()
+        def set_mirror(self, mirrored):
+            self.calls.append(mirrored)
+
     calibrator = Calibrator(BOARD, CalibratorConfig())
-    calls = []
-    app = LiveCalibrationApp(
-        root,
-        calibrator=calibrator,
-        result_queue=queue.Queue(),
-        preview_queue=queue.Queue(),
-        consumer=_StubConsumer(),
-        subscribe_fn=lambda topic: topic,
-        set_mirror_fn=calls.append,
-    )
+    session = CalibrationSession(calibrator, mirror=False)
+    source = _Source()
+    session.attach_source(source)
+    session.consumer.capturing.set()
 
     corners = np.zeros((BOARD.n_cols * BOARD.n_rows, 2), dtype=float)
     calibrator.image_size = (960, 600)
@@ -279,13 +256,12 @@ def test_live_toggle_switches_orientation_and_drops_old_samples():
     ))
     calibrator.calibrated = True
 
-    app.mirror.set(True)
-    app._on_mirror_toggled()
-    root.destroy()
+    session.set_mirror(True)
 
-    assert calls == [True], calls
+    assert source.calls == [False, True], source.calls
     assert len(calibrator.db) == 0, "the old samples were kept"
     assert calibrator.calibrated is False
+    assert session.consumer.capturing.is_set(), "capture was not resumed"
     print("ok: live mirror toggle flips the stream and drops the old samples")
 
 

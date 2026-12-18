@@ -1,55 +1,36 @@
 """
-Live ROS 2 calibration node.
+Live ROS 2 image subscriber.
 
-Mirrors the shape of ROS image_pipeline's ``CalibrationNode`` /
-``cameracalibrator`` entry point, simplified for monocular-only use and
-adapted to hand work off to the Tkinter GUI instead of a cv2.imshow loop:
+Mirrors the shape of ROS image_pipeline's ``CalibrationNode``, simplified for
+monocular-only use and adapted to hand frames to the web session
+(:mod:`uvdar_calibrator.apps.session`) instead of a cv2.imshow loop:
 
 - ``CalibrationSubscriberNode`` subscribes to a ``sensor_msgs/Image``
-  topic (default name ``image``; remap with ``image:=/camera/image_raw``)
-  and pushes each grayscale frame onto *two* independent
-  :class:`BufferQueue`\\ s: ``preview_queue`` (always the freshest frame,
-  for the live camera view) and ``raw_queue`` (feeds detection). These are
-  intentionally separate -- see below.
-- ``FrameConsumerThread`` pulls frames off ``raw_queue`` -- throttled to at
-  most ``rate_hz`` calls per second, since consecutive live frames are
-  near-duplicates that would pay full detection cost only to be rejected
-  by ``is_good_sample`` -- and feeds them to
-  :meth:`~uvdar_calibrator.engine.calibrator.Calibrator.handle_frame`, pushing
-  each result onto ``result_queue`` for the Tkinter app to drain.
-- ``rclpy.spin`` runs on a background :class:`SpinThread`; Tkinter owns
-  the main thread.
+  topic and pushes each grayscale frame onto *two* independent
+  :class:`~uvdar_calibrator.apps.frames.BufferQueue`\\ s: ``preview_queue``
+  (always the freshest frame, for the live camera view) and ``raw_queue``
+  (feeds detection through
+  :class:`~uvdar_calibrator.apps.frames.FrameConsumerThread`).
+- ``rclpy.spin`` runs on a background :class:`SpinThread`; the HTTP server
+  owns the main thread.
 
 The camera preview and detection used to share one throttled queue, so the
-live view could only update as fast as ``handle_frame`` (chessboard/circle
-grid/UV-dot detection) completed, and raising ``--rate_hz`` had no visible
-effect once detection cost -- not the throttle -- was the real bottleneck.
-``preview_queue`` decouples "what the camera sees right now" from "how
-often we attempt to add a calibration sample", so the live view is
-responsive regardless of detection cost or ``--rate_hz``. ``--max_dimension``
-additionally shrinks frames (uniformly, preserving aspect ratio) before
-detection to reduce that cost directly, since a non-uniform resize would
-distort the calibration geometry.
-
-Run it the same way as upstream's cameracalibrator::
-
-    ros2 run uvdar_calibrator cameracalibrator --n_sq_x 6 --n_sq_y 4
-        --spacing_mm 50 image:=/camera/image_raw
+live view could only update as fast as ``handle_frame`` completed.
+``preview_queue`` decouples "what the camera sees right now" from "how often
+we attempt to add a calibration sample". ``max_dimension`` additionally
+shrinks frames (uniformly, preserving aspect ratio) before detection to reduce
+that cost directly, since a non-uniform resize would distort the calibration
+geometry.
 
 There is deliberately no ``SetCameraInfo`` upload here:
-``sensor_msgs/CameraInfo`` distortion models have no slot for the
-OCamCalib polynomial, so results are persisted locally via Export calibration
-(``calib_results.txt``) instead.
+``sensor_msgs/CameraInfo`` distortion models have no slot for the OCamCalib
+polynomial, so results are persisted as ``calib_results.txt`` instead.
 """
 
 from __future__ import annotations
 
-import argparse
-from pathlib import Path
-from queue import Empty, Queue
-import sys
+from queue import Queue
 import threading
-import time
 from typing import List, Optional, Sequence, Tuple
 
 import cv2
@@ -60,41 +41,22 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 import sensor_msgs.msg
 
-from .gui import launch_live_gui
-from ..engine import coverage
-from ..engine.board import LedGridBoard
-from ..engine.calibrator import Calibrator, CalibratorConfig
-from ..engine.detection import PATTERNS, PREVIEW_DIR_NAME, mirror_horizontal
+from .frames import BufferQueue, DEFAULT_RATE_HZ, FrameConsumerThread
+from ..engine.detection import mirror_horizontal
 
-DEFAULT_RATE_HZ = 2.0
-# A live session has no natural stopping point the way a folder of photos
-# does, so without a cap, accepted samples' full-resolution images would
-# accumulate unbounded over a long-running capture. This is generous
-# headroom over what a real calibration session needs (a few dozen at
-# most) while still bounding memory growth.
-DEFAULT_MAX_ACCEPTED_SAMPLES = 300
-
-
-class BufferQueue(Queue):
-    """
-    Queue that discards the oldest element when full.
-
-    Same behavior as upstream camera_calibration's ``BufferQueue``: the
-    consumer always sees the freshest frames instead of an ever-growing
-    backlog.
-    """
-
-    def put(self, item, *args, **kwargs):
-        with self.mutex:
-            if self.maxsize > 0 and self._qsize() == self.maxsize:
-                self._get()
-            self._put(item)
-            self.unfinished_tasks += 1
-            self.not_empty.notify()
+__all__ = [
+    "BufferQueue",
+    "CalibrationSubscriberNode",
+    "DEFAULT_RATE_HZ",
+    "FrameConsumerThread",
+    "SpinThread",
+    "image_topics",
+    "split_ros_args",
+]
 
 
 class SpinThread(threading.Thread):
-    """Run ``rclpy.spin(node)`` in the background; Tkinter owns the main thread."""
+    """Run ``rclpy.spin(node)`` in the background; the web server owns the main thread."""
 
     def __init__(self, node: Node):
         super().__init__(name="rclpy-spin", daemon=True)
@@ -109,69 +71,6 @@ class SpinThread(threading.Thread):
             pass
 
 
-class FrameConsumerThread(threading.Thread):
-    """
-    Pull raw frames off a queue and run them through the Calibrator.
-
-    Processing is throttled to at most ``rate_hz`` ``handle_frame`` calls
-    per second (frames arriving faster are dropped before paying any
-    detection cost). Each processed frame's ``FrameResult`` is pushed,
-    together with the frame itself, onto ``result_queue`` for the Tkinter
-    side to drain via ``root.after`` polling.
-    """
-
-    def __init__(
-        self,
-        raw_queue: Queue,
-        result_queue: Queue,
-        calibrator: Calibrator,
-        rate_hz: float = DEFAULT_RATE_HZ,
-    ):
-        super().__init__(name="frame-consumer", daemon=True)
-        self.raw_queue = raw_queue
-        self.result_queue = result_queue
-        self.calibrator = calibrator
-        self.min_period = (1.0 / float(rate_hz)) if rate_hz > 0 else 0.0
-
-        #: Cleared to pause capture (frames are still received but dropped).
-        self.capturing = threading.Event()
-        self.capturing.set()
-        #: Held while handle_frame runs; lets the GUI wait out an in-flight
-        #: frame before starting the solver (see wait_until_idle).
-        self.handle_lock = threading.Lock()
-
-        self._stop_event = threading.Event()
-        self._last_processed = 0.0
-        self._seq = 0
-
-    def stop(self):
-        self._stop_event.set()
-
-    def wait_until_idle(self):
-        """Block until no handle_frame call is in flight."""
-        with self.handle_lock:
-            pass
-
-    def run(self):
-        while not self._stop_event.is_set():
-            try:
-                gray = self.raw_queue.get(timeout=0.1)
-            except Empty:
-                continue
-            if not self.capturing.is_set():
-                continue
-
-            now = time.monotonic()
-            if now - self._last_processed < self.min_period:
-                continue  # throttle: drop frames arriving faster than rate_hz
-            self._last_processed = now
-
-            self._seq += 1
-            with self.handle_lock:
-                result = self.calibrator.handle_frame(gray, f"live_frame_{self._seq:05d}")
-            self.result_queue.put((result, gray))
-
-
 class CalibrationSubscriberNode(Node):
     """Subscribe to a sensor_msgs/Image topic and queue grayscale frames."""
 
@@ -179,7 +78,7 @@ class CalibrationSubscriberNode(Node):
         self,
         raw_queue: Queue,
         preview_queue: Queue,
-        image_topic: str = "image",
+        image_topic: Optional[str] = "image",
         max_dimension: Optional[int] = None,
         mirror: bool = False,
     ):
@@ -193,7 +92,8 @@ class CalibrationSubscriberNode(Node):
         self.mirror = bool(mirror)
         self.bridge = cv_bridge.CvBridge()
         self._sub = None
-        self.subscribe(image_topic)
+        if image_topic:
+            self.subscribe(image_topic)
 
     def subscribe(self, image_topic: str) -> str:
         """(Re)subscribe to ``image_topic``; returns the resolved topic name."""
@@ -208,6 +108,12 @@ class CalibrationSubscriberNode(Node):
         )
         self.get_logger().info(f"Subscribed to {self._sub.topic_name}")
         return self._sub.topic_name
+
+    def unsubscribe(self) -> None:
+        """Stop receiving images until the next ``subscribe``."""
+        if self._sub is not None:
+            self.destroy_subscription(self._sub)
+            self._sub = None
 
     @property
     def resolved_topic(self) -> str:
@@ -291,13 +197,20 @@ class CalibrationSubscriberNode(Node):
         return gray
 
 
-def _split_ros_args(argv: Sequence[str]) -> Tuple[List[str], Optional[List[str]]]:
+def image_topics(node: Node) -> List[str]:
+    """Every ``sensor_msgs/Image`` topic currently visible in the ROS graph."""
+    return sorted(
+        name for name, types in node.get_topic_names_and_types()
+        if "sensor_msgs/msg/Image" in types
+    )
+
+
+def split_ros_args(argv: Sequence[str]) -> Tuple[List[str], Optional[List[str]]]:
     """
     Split argv into (app args, args for rclpy.init).
 
     Everything from ``--ros-args`` on goes to rclpy, and bare ``name:=value``
-    remap tokens are accepted anywhere (upstream cameracalibrator style, so
-    ``image:=/camera/image_raw`` works without an explicit ``--ros-args -r``).
+    remap tokens are accepted anywhere (upstream cameracalibrator style).
     """
     argv = list(argv)
     ros_args: List[str] = []
@@ -321,204 +234,3 @@ def _split_ros_args(argv: Sequence[str]) -> Tuple[List[str], Optional[List[str]]
             ros_args += ["-r", remap]
 
     return app_args, (ros_args if ros_args else None)
-
-
-def add_sample_selection_args(p: argparse.ArgumentParser) -> None:
-    """
-    Add the sample-selection / readiness knobs.
-
-    These defaults were tuned against one 23-image capture set, and two of
-    them are rig-dependent: the Size target is a claim about what your lens,
-    board size and available floor space can physically reach.
-    """
-    p.add_argument(
-        "--sample_threshold",
-        type=float,
-        default=coverage.DEFAULT_SAMPLE_THRESHOLD,
-        help=(
-            "Minimum L1 distance in [x, y, size, skew] space between a candidate "
-            "and every already-accepted sample. Lower accepts more, more similar "
-            f"images. Default: {coverage.DEFAULT_SAMPLE_THRESHOLD}."
-        ),
-    )
-
-    p.add_argument(
-        "--param_ranges",
-        type=float,
-        nargs=4,
-        metavar=("X", "Y", "SIZE", "SKEW"),
-        default=None,
-        help=(
-            "Per-axis span an accepted-sample set must cover for each readiness "
-            "bar to reach 100%%. SIZE especially is rig-dependent -- if your lens "
-            "and board cannot vary apparent size that much, lower it rather than "
-            "overriding the readiness gate. Default: "
-            f"{' '.join(str(v) for v in coverage.DEFAULT_PARAM_RANGES)}."
-        ),
-    )
-
-    p.add_argument(
-        "--min_db_size",
-        type=int,
-        default=coverage.DEFAULT_MIN_DB_SIZE,
-        help=(
-            "Minimum accepted samples before calibration is considered ready. "
-            "ANDed with full per-axis range progress, so both must hold. "
-            f"Default: {coverage.DEFAULT_MIN_DB_SIZE}."
-        ),
-    )
-
-
-def sample_selection_config_kwargs(args: argparse.Namespace) -> dict:
-    """Turn the sample-selection flags into CalibratorConfig kwargs."""
-    kwargs = {
-        "sample_threshold": args.sample_threshold,
-        "min_db_size": args.min_db_size,
-    }
-    if args.param_ranges is not None:
-        kwargs["param_ranges"] = tuple(args.param_ranges)
-    return kwargs
-
-
-def _build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="ros2 run uvdar_calibrator cameracalibrator",
-        description=(
-            "Live OCamCalib-style calibration from a sensor_msgs/Image topic. "
-            "Subscribes to 'image' (remap with image:=/camera/image_raw) and feeds "
-            "frames into the Calibrator engine."
-        ),
-    )
-    p.add_argument("--n_sq_x", type=int, default=6,
-                   help="Squares along x direction. Default: 6.")
-    p.add_argument("--n_sq_y", type=int, default=4,
-                   help="Squares along y direction. Default: 4.")
-    p.add_argument("--spacing_mm", type=float, default=50.0,
-                   help="Grid spacing in millimeters. Default: 50.")
-    p.add_argument("--pattern", choices=PATTERNS, default=PATTERNS[0],
-                   help=(
-                       "Calibration target: the UV LED grid, or a printed "
-                       "checkerboard whose inner corners match the grid size. "
-                       "Can be switched in the GUI. "
-                       f"Default: {PATTERNS[0]}."
-                   ))
-    p.add_argument("--taylor_order", type=int, default=4,
-                   help="Polynomial degree. Default: 4.")
-    p.add_argument("--output_dir", default=".",
-                   help="Folder for calib_results.txt and previews.")
-    p.add_argument("--camera_id", default="",
-                   help=(
-                       "Camera identifier written to the driver config by the "
-                       "calibration wizard. "
-                       "Used for the suggested SAVE filename."
-                   ))
-    p.add_argument("--rate_hz", type=float, default=DEFAULT_RATE_HZ,
-                   help=(
-                       "Maximum frame-processing rate. Frames arriving faster are "
-                       "dropped before detection; consecutive live frames are "
-                       f"near-duplicates anyway. Default: {DEFAULT_RATE_HZ}."
-                   ))
-    p.add_argument("--fov_radius_frac", type=float, default=None,
-                   help=(
-                       "Radius of the camera's usable image circle (e.g. a fisheye "
-                       "lens whose FOV doesn't fill the full sensor rectangle), as a "
-                       "fraction of min(width, height)/2, centered on the frame. "
-                       "Default: None, meaning the full rectangular frame is assumed "
-                       "usable."
-                   ))
-    p.add_argument("--max_dimension", type=int, default=None,
-                   help=(
-                       "Downscale incoming frames (uniformly, preserving aspect "
-                       "ratio) so the longer side doesn't exceed this many pixels, "
-                       "before detection. Reduces detection cost on high-resolution "
-                       "cameras. Default: None (no downscaling)."
-                   ))
-    p.add_argument("--max_accepted_samples", type=int, default=DEFAULT_MAX_ACCEPTED_SAMPLES,
-                   help=(
-                       "Hard cap on accepted samples. A live session has no natural "
-                       "stopping point, so accepted samples' full-resolution "
-                       "images (kept for diagnostic plots "
-                       "and sample browsing) would otherwise grow unbounded over a "
-                       f"long-running capture. Default: {DEFAULT_MAX_ACCEPTED_SAMPLES}."
-                   ))
-    p.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
-                   help=(
-                       "Mirror (flip left-right) the incoming frames before they "
-                       "are shown and detected, for cameras whose driver delivers a "
-                       "mirrored image. The model that comes out describes the "
-                       "mirrored view. Can be switched at runtime in the GUI. "
-                       "Default: on (--no-mirror turns it off)."
-                   ))
-    add_sample_selection_args(p)
-    return p
-
-
-def main(argv: Optional[Sequence[str]] = None) -> None:
-    if argv is None:
-        argv = sys.argv[1:]
-    app_args, ros_args = _split_ros_args(argv)
-
-    parser = _build_arg_parser()
-    args = parser.parse_args(app_args)
-
-    board = LedGridBoard(
-        n_sq_x=args.n_sq_x, n_sq_y=args.n_sq_y, spacing_mm=args.spacing_mm
-    )
-    config = CalibratorConfig(
-        taylor_order=args.taylor_order,
-        pattern=args.pattern,
-        preview_dir=str(Path(args.output_dir) / PREVIEW_DIR_NAME),
-        # A live stream produces an endless supply of detected-but-rejected
-        # near-duplicates; only write preview files for accepted samples.
-        save_previews_for_rejected=False,
-        fov_radius_frac=args.fov_radius_frac,
-        max_accepted_samples=args.max_accepted_samples,
-        **sample_selection_config_kwargs(args),
-    )
-    calibrator = Calibrator(board, config)
-
-    raw_queue: Queue = BufferQueue(maxsize=1)
-    preview_queue: Queue = BufferQueue(maxsize=1)
-    result_queue: Queue = Queue()
-
-    rclpy.init(args=ros_args)
-    node = CalibrationSubscriberNode(
-        raw_queue,
-        preview_queue,
-        image_topic="image",
-        max_dimension=args.max_dimension,
-        mirror=args.mirror,
-    )
-
-    spin_thread = SpinThread(node)
-    spin_thread.start()
-    consumer = FrameConsumerThread(
-        raw_queue, result_queue, calibrator, rate_hz=args.rate_hz
-    )
-    consumer.start()
-
-    try:
-        launch_live_gui(
-            calibrator,
-            result_queue,
-            preview_queue,
-            consumer,
-            subscribe_fn=node.subscribe,
-            initial_topic=node.resolved_topic,
-            camera_id=args.camera_id,
-            output_dir=args.output_dir,
-            mirror=args.mirror,
-            set_mirror_fn=node.set_mirror,
-        )
-    finally:
-        consumer.stop()
-        try:
-            rclpy.shutdown()
-        except Exception:
-            pass
-        spin_thread.join(timeout=2.0)
-        consumer.join(timeout=2.0)
-
-
-if __name__ == "__main__":
-    main()

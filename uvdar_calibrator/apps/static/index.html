@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UVDAR Calibrator</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>UVDAR Calibrator</h1>
+  <button id="camera-button" type="button" class="camera-button" title="Choose or change the camera">
+    <span id="camera-dot" class="dot"></span>
+    <span id="camera-chip">No camera</span>
+    <span class="muted">&#9662;</span>
+  </button>
+  <span class="spacer"></span>
+  <button id="logs-button" type="button" class="ghost">Driver logs</button>
+  <button id="quit-button" type="button" class="ghost danger">Quit</button>
+</header>
+
+<div id="ros-error" class="banner error" hidden></div>
+
+<section class="panel settings">
+  <span class="panel-title">Target</span>
+  <form id="board-form" class="inline">
+    <label>Grid squares X <input id="n-sq-x" type="number" min="1" max="30" step="1"></label>
+    <label>Y <input id="n-sq-y" type="number" min="1" max="30" step="1"></label>
+    <label>Spacing <input id="spacing" type="number" min="0.1" step="any"> mm</label>
+  </form>
+  <span class="sep"></span>
+  <span class="segmented" role="radiogroup" aria-label="Target">
+    <label><input type="radio" name="pattern" value="led"> UV LEDs</label>
+    <label><input type="radio" name="pattern" value="chessboard"> Checkerboard</label>
+  </span>
+  <span class="sep"></span>
+  <label class="check"><input id="mirror" type="checkbox"> Mirror image</label>
+  <span class="spacer"></span>
+  <button id="capture-button" type="button" class="primary">Start capture</button>
+</section>
+
+<main class="layout">
+  <section class="viewer">
+    <div class="image-wrap">
+      <img id="stream" alt="Camera image">
+      <div id="no-camera" class="no-camera" hidden>
+        <p>No camera selected</p>
+        <button id="no-camera-button" type="button" class="primary">Choose camera</button>
+      </div>
+    </div>
+    <div class="nav">
+      <button id="live-button" type="button" hidden>&#8617; Back to live</button>
+      <button id="prev-button" type="button" title="Previous sample (Left arrow)">&#9664; Prev</button>
+      <button id="next-button" type="button" title="Next sample (Right arrow)">Next &#9654;</button>
+      <button id="delete-button" type="button">Delete sample</button>
+      <span id="caption" class="caption muted"></span>
+      <span class="spacer"></span>
+      <label class="check" title="Available after CALIBRATE: straight lines must look straight">
+        <input id="forward-view" type="checkbox" disabled> Forward view
+      </label>
+      <label class="fov">FOV <input id="fov" type="number" min="60" max="140" step="5" disabled>&deg;</label>
+    </div>
+  </section>
+
+  <aside class="sidebar">
+    <section class="card readiness">
+      <div class="panel-title">Calibration progress</div>
+      <div id="verdict" class="verdict">Waiting for frames</div>
+      <div id="action" class="action"></div>
+      <div id="detail" class="detail muted"></div>
+      <div id="bars" class="bars"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">Board position coverage</div>
+      <svg id="coverage" viewBox="0 0 320 180" role="img" aria-label="Coverage map"></svg>
+    </section>
+
+    <section class="card actions">
+      <button id="calibrate-button" type="button" class="primary big" disabled>CALIBRATE</button>
+      <div id="result" class="result" hidden></div>
+      <div class="row">
+        <button id="plots-button" type="button" disabled>Show plots</button>
+        <button id="clear-button" type="button" class="ghost danger">Clear samples</button>
+      </div>
+      <form id="export-form" class="export">
+        <label>File name <input id="export-name" type="text" autocomplete="off" disabled></label>
+        <button id="export-button" type="submit" disabled>Export &amp; download</button>
+      </form>
+      <div id="export-result" class="muted small"></div>
+    </section>
+  </aside>
+</main>
+
+<footer id="status" class="status">Connecting...</footer>
+
+<div id="toast" class="toast" hidden></div>
+
+<dialog id="camera-dialog" class="compact">
+  <div class="dialog-head">
+    <span class="panel-title">Camera</span>
+    <span class="spacer"></span>
+    <button type="button" class="ghost" data-close>Close</button>
+  </div>
+  <div class="dialog-body camera-body">
+    <div id="camera-message" class="muted camera-message"></div>
+    <div id="camera-list-head" class="list-head">
+      <span class="field-title">Detected cameras</span>
+      <span class="spacer"></span>
+      <button id="scan-button" type="button" class="ghost small-button">&#8635; Scan again</button>
+    </div>
+    <div id="camera-list" class="camera-list"><p class="muted">Looking for cameras...</p></div>
+    <details id="other-camera" class="other-camera">
+      <summary>Other ways to connect</summary>
+      <div class="other-grid">
+        <form id="manual-camera" class="manual">
+          <div class="field-title">Start a camera by identifier</div>
+          <label>Type
+            <select id="manual-kind">
+              <option value="libcamera">libcamera (Raspberry Pi)</option>
+              <option value="basler">Basler</option>
+            </select>
+          </label>
+          <label>Identifier
+            <input id="manual-id" type="text" placeholder="serial number or device-tree path" autocomplete="off">
+          </label>
+          <label id="suffix-label">Topic suffix
+            <input id="manual-suffix" type="text" value="front" autocomplete="off">
+          </label>
+          <button type="submit" class="primary">Start camera</button>
+        </form>
+        <form id="topic-form" class="manual">
+          <div class="field-title">Use an already running camera</div>
+          <label>Image topic
+            <input id="topic-input" type="text" list="topic-list" placeholder="/camera/image_raw" autocomplete="off">
+            <datalist id="topic-list"></datalist>
+          </label>
+          <button type="submit">Subscribe</button>
+        </form>
+      </div>
+    </details>
+  </div>
+</dialog>
+
+<dialog id="plots-dialog">
+  <div class="dialog-head">
+    <div id="plot-tabs" class="tabs"></div>
+    <span class="spacer"></span>
+    <a id="plot-open" target="_blank" rel="noopener">Open full size</a>
+    <button type="button" class="ghost" data-close>Close</button>
+  </div>
+  <div id="sample-strip" class="sample-strip" hidden></div>
+  <div class="dialog-body">
+    <p id="plots-loading" class="muted">Rendering plots...</p>
+    <img id="plot-image" alt="">
+    <div id="plot-description" class="plot-description" hidden></div>
+  </div>
+</dialog>
+
+<dialog id="done-dialog" class="compact">
+  <div class="dialog-head">
+    <span id="done-title" class="panel-title">Calibration done</span>
+    <span class="spacer"></span>
+    <button type="button" class="ghost" data-close>Close</button>
+  </div>
+  <div class="dialog-body done-body">
+    <div id="done-summary" class="done-summary"></div>
+    <form id="done-form" class="export">
+      <label>File name <input id="done-name" type="text" autocomplete="off"></label>
+      <button type="submit" class="primary">Export &amp; download</button>
+    </form>
+    <div class="row">
+      <button id="done-plots" type="button">Show plots</button>
+    </div>
+    <div id="done-note" class="muted small"></div>
+  </div>
+</dialog>
+
+<dialog id="logs-dialog">
+  <div class="dialog-head">
+    <span class="panel-title">Driver and router output</span>
+    <span class="spacer"></span>
+    <button type="button" id="logs-refresh">Refresh</button>
+    <button type="button" class="ghost" data-close>Close</button>
+  </div>
+  <pre id="logs-text" class="dialog-body logs"></pre>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

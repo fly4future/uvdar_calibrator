@@ -4,8 +4,8 @@ Matplotlib diagnostics for a completed calibration.
 Every function here draws into an ``Axes``/``Figure`` handed to it and shows
 nothing: :func:`build_diagnostic_figures` assembles the four diagnostics as
 plain :class:`matplotlib.figure.Figure` objects, and
-:mod:`uvdar_calibrator.diagnostics.plot_window` puts them on screen as tabs of
-one window. Pyplot is deliberately not imported -- it is the global figure
+the web app renders them to PNG, one tab each on the page. Pyplot is
+deliberately not imported -- it is the global figure
 manager, and going through it is what used to open one blocking window per
 accepted sample (N + 3 windows to close by hand).
 
@@ -122,6 +122,44 @@ def draw_axes(
     )
 
 
+def _draw_reprojection_panel(
+    ax,
+    ocam_model: OCamModel,
+    RRfin: np.ndarray,
+    kk: int,
+    Xt: np.ndarray,
+    Yt: np.ndarray,
+    Xp_abs: np.ndarray,
+    Yp_abs: np.ndarray,
+    image: Optional[np.ndarray],
+    n_sq_y: int,
+    markersize: Optional[float] = None,
+) -> None:
+    """One sample: its image, detected (+) and reprojected (o) points, the center."""
+    k = idx(kk)
+    if image is None:
+        image = 255 * np.ones((ocam_model.height, ocam_model.width))
+
+    xx = RRfin[:, :, k] @ np.vstack(
+        [
+            np.asarray(Xt).ravel(),
+            np.asarray(Yt).ravel(),
+            np.ones(np.asarray(Xt).size),
+        ]
+    )
+    m = world2cam(xx, ocam_model)
+    ms = {} if markersize is None else {"markersize": markersize}
+
+    ax.imshow(image, cmap="gray")
+    ax.plot(Yp_abs[:, 0, k], Xp_abs[:, 0, k], "r+", **ms)
+    ax.plot(m[1, :], m[0, :], COLORS[(kk - 1) % 6] + "o", fillstyle="none", **ms)
+    ax.plot(ocam_model.yc, ocam_model.xc, "ro", fillstyle="none", **ms)
+    ax.axis([1, ocam_model.width, ocam_model.height, 1])
+    ax.set_xticks([])
+    ax.set_yticks([])
+    draw_axes(ax, Xp_abs[:, 0, k], Yp_abs[:, 0, k], n_sq_y)
+
+
 def draw_reprojection(
     fig: Figure,
     ocam_model: OCamModel,
@@ -145,80 +183,73 @@ def draw_reprojection(
         return
 
     # Squarish grid: with 23 samples the panels are small, which is what the
-    # toolbar's zoom is for -- better than 23 windows.
+    # per-sample figure (build_reprojection_sample_figure) is for.
     n_cols = int(math.ceil(math.sqrt(n)))
     n_rows = int(math.ceil(n / n_cols))
 
     for panel, kk in enumerate(ima_proc, start=1):
         k = idx(kk)
         ax = fig.add_subplot(n_rows, n_cols, panel)
-
-        if images is not None and k < len(images):
-            I = images[k]  # noqa: E741 -- MATLAB port keeps upstream's name
-        else:
-            I = 255 * np.ones(  # noqa: E741
-                (
-                    ocam_model.height,
-                    ocam_model.width,
-                )
-            )
-
-        xx = RRfin[:, :, k] @ np.vstack(
-            [
-                np.asarray(Xt).ravel(),
-                np.asarray(Yt).ravel(),
-                np.ones(np.asarray(Xt).size),
-            ]
+        image = images[k] if images is not None and k < len(images) else None
+        _draw_reprojection_panel(
+            ax, ocam_model, RRfin, kk, Xt, Yt, Xp_abs, Yp_abs, image, n_sq_y,
         )
-
-        m = world2cam(xx, ocam_model)
-
-        xp = m[0, :]
-        yp = m[1, :]
-
-        ax.imshow(I, cmap="gray")
-
         ax.set_title(f"Image {kk}", fontsize=9)
 
-        ax.plot(
-            Yp_abs[:, 0, k],
-            Xp_abs[:, 0, k],
-            "r+",
-        )
-
-        ax.plot(
-            yp,
-            xp,
-            COLORS[(kk - 1) % 6] + "o",
-            fillstyle="none",
-        )
-
-        ax.plot(
-            ocam_model.yc,
-            ocam_model.xc,
-            "ro",
-            fillstyle="none",
-        )
-
-        ax.axis(
-            [
-                1,
-                ocam_model.width,
-                ocam_model.height,
-                1,
-            ]
-        )
-        ax.set_xticks([])
-        ax.set_yticks([])
-
-        draw_axes(
-            ax,
-            Xp_abs[:, 0, k],
-            Yp_abs[:, 0, k],
-            n_sq_y,
-        )
-
     fig.suptitle("Image points (+) and reprojected grid points (o)")
+
+
+def build_reprojection_sample_figure(
+    ocam_model: OCamModel,
+    RRfin: np.ndarray,
+    kk: int,
+    Xt: np.ndarray,
+    Yt: np.ndarray,
+    Xp_abs: np.ndarray,
+    Yp_abs: np.ndarray,
+    image: Optional[np.ndarray] = None,
+    n_sq_y: int = 4,
+    mean_error: Optional[float] = None,
+) -> Figure:
+    """
+    One sample large: the whole image, and a close-up of the grid.
+
+    The overview packs every sample into one figure, where the markers are
+    too small to judge; here the right panel is cropped to the detected and
+    reprojected points with a margin, and the markers are drawn larger.
+    """
+    k = idx(kk)
+    fig = Figure(figsize=(14, 6), layout="constrained")
+    whole = fig.add_subplot(1, 2, 1)
+    close = fig.add_subplot(1, 2, 2)
+    for ax, size in ((whole, None), (close, 12)):
+        _draw_reprojection_panel(
+            ax, ocam_model, RRfin, kk, Xt, Yt, Xp_abs, Yp_abs, image, n_sq_y,
+            markersize=size,
+        )
+
+    rows = Xp_abs[:, 0, k]
+    cols = Yp_abs[:, 0, k]
+    r0, r1 = np.nanmin(rows), np.nanmax(rows)
+    c0, c1 = np.nanmin(cols), np.nanmax(cols)
+    margin = max(0.15 * max(r1 - r0, c1 - c0), 15.0)
+    close.axis([c0 - margin, c1 + margin, r1 + margin, r0 - margin])
+    whole.add_patch(_rectangle(c0 - margin, r0 - margin, c1 - c0 + 2 * margin,
+                               r1 - r0 + 2 * margin))
+
+    whole.set_title(f"Image {kk}: whole frame")
+    close.set_title("Close-up of the grid")
+    title = f"Sample {kk}: detected (+) and reprojected (o) points"
+    if mean_error is not None:
+        title += f" -- mean reprojection error {mean_error:.3f} px"
+    fig.suptitle(title)
+    return fig
+
+
+def _rectangle(x, y, w, h):
+    from matplotlib.patches import Rectangle
+
+    return Rectangle((x, y), w, h, fill=False, edgecolor="yellow", linewidth=1)
 
 
 def draw_error_analysis(
@@ -345,25 +376,43 @@ def draw_extrinsics(
     Xt: np.ndarray,
     Yt: np.ndarray,
 ) -> None:
-    """Draw board points and per-sample camera translations; ax must be 3d."""
-    ax.scatter(
-        np.asarray(Xt).ravel(),
-        np.asarray(Yt).ravel(),
-        np.zeros(np.asarray(Xt).size),
-        marker="o",
-    )
+    """
+    Draw every sample's board where it was, in the camera frame; ax must be 3d.
+
+    A board point (X, Y, 0) sits at ``RRfin[:, :, k] @ [X, Y, 1]`` in the
+    camera frame: RRfin holds the rotation's first two columns and the
+    translation, as OCamCalib stores it.
+    """
+    X = np.asarray(Xt, dtype=float).ravel()
+    Y = np.asarray(Yt, dtype=float).ravel()
+    points = np.vstack([X, Y, np.ones_like(X)])
+    x0, x1, y0, y1 = X.min(), X.max(), Y.min(), Y.max()
+    outline = np.array([[x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0], [1, 1, 1, 1, 1]])
+    everything = [np.zeros((3, 1))]
 
     for i in ima_proc:
         k = idx(i)
-        T = RRfin[:, 2, k]
+        color = COLORS[(i - 1) % len(COLORS)]
+        P = RRfin[:, :, k] @ points
+        B = RRfin[:, :, k] @ outline
+        ax.plot(B[0], B[1], B[2], color=color, linewidth=1)
+        ax.scatter(P[0], P[1], P[2], color=color, s=3)
+        c = P.mean(axis=1)
+        ax.text(c[0], c[1], c[2], str(i), fontsize=8)
+        everything.append(P)
 
-        ax.scatter(T[0], T[1], T[2], marker="^")
-        ax.text(T[0], T[1], T[2], str(i))
+    ax.scatter([0], [0], [0], marker="^", color="k", s=80)
+    ax.text(0, 0, 0, "  camera", fontsize=9)
 
-    ax.set_title("Extrinsic approximation from RRfin translations")
-    ax.set_xlabel("X")
-    ax.set_ylabel("Y")
-    ax.set_zlabel("Z")
+    # Equal scale on all axes, so the boards keep their shape.
+    allp = np.hstack(everything)
+    lo, hi = allp.min(axis=1), allp.max(axis=1)
+    ax.set_box_aspect(np.maximum(hi - lo, 1e-6))
+
+    ax.set_title("Board positions in the camera frame")
+    ax.set_xlabel("X [mm]")
+    ax.set_ylabel("Y [mm]")
+    ax.set_zlabel("Z [mm]")
 
 
 def build_diagnostic_figures(
@@ -380,8 +429,7 @@ def build_diagnostic_figures(
     """
     Build the four diagnostics as ``(tab title, Figure)`` pairs.
 
-    Nothing is shown; pass the result to
-    :func:`uvdar_calibrator.diagnostics.plot_window.show_diagnostics`. The
+    Nothing is shown; the web session renders each with ``savefig``. The
     layout engine is set per figure rather than calling ``tight_layout`` here,
     because that needs a renderer these figures do not have until a canvas is
     attached.

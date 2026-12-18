@@ -9,13 +9,11 @@ services:
     stdin_open: true
     tty: true
     environment:
-      - DISPLAY
       - HOST_UID=${HOST_UID:-1000}
       - HOST_GID=${HOST_GID:-1000}
     volumes:
       - .:/ros2_ws/src/uvdar_calibrator
       - ./calibration_output:/calibration_output
-      - /tmp/.X11-unix:/tmp/.X11-unix
       - /dev:/dev
 
       - ros2_ws_build:/ros2_ws/build

@@ -23,6 +23,8 @@ ENV TERM=xterm-256color
 ENV COLORTERM=truecolor
 ENV RCUTILS_COLORIZED_OUTPUT=1
 ENV PYTHONDONTWRITEBYTECODE=1
+ENV ROS_DISTRO=${ROS_DISTRO}
+ENV RMW_IMPLEMENTATION=rmw_zenoh_cpp
 
 # Download the Basler Pylon SDK (.debs tars) for the target platform. TARGETPLATFORM is set automatically by buildkit
 RUN mkdir -p /tmp/basler-camera-drivers && \
@@ -83,7 +85,7 @@ RUN echo "source /opt/ros/${ROS_DISTRO}/setup.bash" >> /root/.bashrc && \
 # /ros2_ws/src/uvdar_calibrator and rebuilt on every start (only this package,
 # and incrementally, since build/install live in volumes)
 FROM base AS dev
-CMD ["bash", "-c", "colcon build --symlink-install && cd src/uvdar_calibrator && exec python3 -m uvdar_calibrator.apps.camera_wizard"]
+CMD ["bash", "-c", "source /opt/ros/${ROS_DISTRO}/setup.bash && source /deps_ws/install/setup.bash && colcon build --symlink-install && exec src/uvdar_calibrator/config/start.sh"]
 
 # Production image (default target): the source is baked in and prebuilt
 FROM base
@@ -91,4 +93,5 @@ ARG ROS_DISTRO
 COPY . /ros2_ws/src/uvdar_calibrator
 RUN . /opt/ros/${ROS_DISTRO}/setup.sh && colcon build --symlink-install
 WORKDIR /ros2_ws/src/uvdar_calibrator
-CMD ["python3", "-m", "uvdar_calibrator.apps.camera_wizard"]
+EXPOSE 8080
+CMD ["/ros2_ws/src/uvdar_calibrator/config/start.sh"]

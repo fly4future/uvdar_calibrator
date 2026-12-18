@@ -20,7 +20,7 @@
   <depend>python3-opencv</depend>
   <depend>python3-numpy</depend>
   <depend>python3-matplotlib</depend>
-  <exec_depend>python3-tk</exec_depend>
+  <exec_depend>tmux</exec_depend>
 
   <!-- Deliberately NOT depended on, unlike upstream camera_calibration:
        message_filters (stereo time-sync only; this tool is monocular) and

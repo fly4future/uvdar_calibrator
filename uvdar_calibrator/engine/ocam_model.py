@@ -54,6 +54,17 @@ class OCamModel:
     invpol: Optional[np.ndarray] = None
 
 
+#: Relative singular-value cutoff for the linear solves in plot_RR and
+#: omni_find_parameters_fun. Their systems mix pixel and millimetre terms up to
+#: rho^4 and are badly conditioned (condition number ~6e12 on example_images/).
+#: MATLAB's default pinv cutoff, max(size) * eps (~3.6e-13 there), discards a
+#: singular value the solution needs: run on the same samples, the original
+#: toolbox then lands 3 px off-center at 8.8 px mean error, against 0.23 px
+#: with this cutoff (numpy's default, pinned here so a library change cannot
+#: move it).
+PINV_RCOND = 1e-15
+
+
 def idx(i: int) -> int:
     """Convert MATLAB-style 1-based image number to Python index."""
     return int(i) - 1
@@ -408,7 +419,7 @@ def plot_RR(
 
         QQ = np.vstack([MB, MD])
 
-        s = np.linalg.pinv(PP) @ QQ
+        s = np.linalg.pinv(PP, rcond=PINV_RCOND) @ QQ
         ss = s[:3].ravel()
 
         if figure_number > 0:
@@ -659,7 +670,7 @@ def omni_find_parameters_fun(
 
         QQ = np.vstack(QQ_parts)
 
-        s = np.linalg.pinv(PP) @ QQ
+        s = np.linalg.pinv(PP, rcond=PINV_RCOND) @ QQ
 
         last_s = s.ravel()
         last_ss = last_s[:order]
@@ -708,27 +719,17 @@ def reprojectpoints(
             ]
         )
 
-        xp, yp = omni3d2pixel(
-            ocam_model.ss,
-            xx,
-            ocam_model.width,
-            ocam_model.height,
-        )
-
-        stt = np.sqrt(
-            (Xp_abs[:, 0, k] - ocam_model.xc - xp) ** 2
-            + (Yp_abs[:, 0, k] - ocam_model.yc - yp) ** 2
-        )
+        # Through the affine terms, as reprojectpoints_adv.m does after a
+        # refinement; before one they are 1, 0, 0 and this is the plain
+        # reprojectpoints.m formula.
+        m = world2cam(xx, ocam_model)
+        sq = (Xp_abs[:, 0, k] - m[0, :]) ** 2 + (Yp_abs[:, 0, k] - m[1, :]) ** 2
+        stt = np.sqrt(sq)
 
         err.append(float(np.nanmean(stt)))
         stderr.append(float(np.nanstd(stt)))
 
-        MSE += float(
-            np.nansum(
-                (Xp_abs[:, 0, k] - ocam_model.xc - xp) ** 2
-                + (Yp_abs[:, 0, k] - ocam_model.yc - yp) ** 2
-            )
-        )
+        MSE += float(np.nansum(sq))
 
     err = np.asarray(err)
     stderr = np.asarray(stderr)
@@ -742,28 +743,6 @@ def reprojectpoints(
 
     print(f"\nAverage error [pixels]\n\n {avg:f}")
     print(f"\nSum of squared errors\n\n {MSE:f}")
-
-    if avg < 1.0:
-        if len(ima_proc) < 5:
-            # Reprojection error measures fit-to-training-data, not
-            # generalization -- a calibration from a handful of samples can
-            # look identical (low pixel error, "OK" wording) to a genuinely
-            # good one while actually being overfit. This module has no
-            # knowledge of "goodness"/sample diversity (see module
-            # docstring), so len(ima_proc) is the only diversity proxy
-            # available here; it's a floor, not a substitute for
-            # coverage.compute_goodenough's real range-based check.
-            print(
-                f"\nAverage error is below 1 pixel, but this fit used only "
-                f"{len(ima_proc)} sample(s) -- low reprojection error from a "
-                "small sample set does not mean the calibration will "
-                "generalize; it may simply be overfit. Capture more, more "
-                "varied views before trusting this result.\n"
-            )
-        else:
-            print("\nAverage error is below 1 pixel: OK.\n")
-    else:
-        print("\nWARNING: average error is above 1 pixel. Check marker extraction/calibration.\n")
 
     return err, stderr, MSE
 
@@ -1070,6 +1049,233 @@ def recomp_corner_calib(
         f"Corners recomputed safely. Changed points: {changed_total}, "
         f"kept/rejected: {kept_total}\nDone"
     )
+
+
+# -----------------------------------------------------------------------------
+# Nonlinear refinement (OCamCalib's "Calibration Refinement")
+# -----------------------------------------------------------------------------
+
+def rodrigues_to_matrix(r: np.ndarray) -> np.ndarray:
+    """Rotation vector -> rotation matrix (what MATLAB's rodrigues() returns)."""
+    r = np.asarray(r, dtype=float).ravel()
+    theta = float(np.linalg.norm(r))
+    if theta < 1e-12:
+        return np.eye(3)
+    k = r / theta
+    K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
+
+
+def matrix_to_rodrigues(R: np.ndarray) -> np.ndarray:
+    """
+    Rotation matrix -> rotation vector.
+
+    Projects onto the nearest rotation first, as MATLAB's rodrigues() does
+    (``R = U*V'`` from an SVD): the r1/r2 columns calibrate() solves for are
+    only approximately orthonormal.
+    """
+    U, _, Vt = np.linalg.svd(np.asarray(R, dtype=float))
+    R = U @ Vt
+    if np.linalg.det(R) < 0:
+        R = U @ np.diag([1.0, 1.0, -1.0]) @ Vt
+    # Quaternion (Shepperd), stable for every angle including pi.
+    tr = np.trace(R)
+    if tr > 0:
+        s = 2.0 * math.sqrt(tr + 1.0)
+        q = np.array([0.25 * s, (R[2, 1] - R[1, 2]) / s,
+                      (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s])
+    else:
+        i = int(np.argmax(np.diag(R)))
+        j, k = (i + 1) % 3, (i + 2) % 3
+        s = 2.0 * math.sqrt(1.0 + R[i, i] - R[j, j] - R[k, k])
+        q = np.empty(4)
+        q[0] = (R[k, j] - R[j, k]) / s
+        q[1 + i] = 0.25 * s
+        q[1 + j] = (R[j, i] + R[i, j]) / s
+        q[1 + k] = (R[k, i] + R[i, k]) / s
+    if q[0] < 0:
+        q = -q
+    v = q[1:]
+    n = float(np.linalg.norm(v))
+    if n < 1e-15:
+        return np.zeros(3)
+    return 2.0 * math.atan2(n, q[0]) * v / n
+
+
+@dataclass
+class RefinementResult:
+    model: OCamModel
+    RRfin: np.ndarray
+    iterations: int
+    rms_before: float
+    rms_after: float
+
+
+def refine_calibration(
+    ocam_model: OCamModel,
+    RRfin: np.ndarray,
+    Xt: np.ndarray,
+    Yt: np.ndarray,
+    Xp_abs: np.ndarray,
+    Yp_abs: np.ndarray,
+    ima_proc: Sequence[int],
+    max_iter: int = 100,
+    tol: float = 1e-10,
+) -> RefinementResult:
+    """
+    Refine poses and intrinsics together by nonlinear least squares.
+
+    This is OCamCalib's "Calibration Refinement" button (optimizefunction.m
+    with prova.m and prova3.m).
+
+    Minimizes the same objective as the original -- the summed squared
+    distance between every measured point and its reprojection through
+    ``world2cam`` -- over the same parameters: every board pose (rotation
+    vector + translation), the center (xc, yc), the affine terms (c, d, e)
+    and the polynomial ``ss`` with its linear term held at 0, as OCamCalib
+    requires.
+
+    Three deliberate departures from optimizefunction.m, all toward a more
+    accurate result:
+
+    - It solves for all parameters jointly with one Levenberg-Marquardt,
+      instead of alternating a pose pass and an intrinsic pass. The
+      alternation converges to the same minimum only after many rounds, and
+      the original never ran more than one: its loop compares ``MSE_new``,
+      which it never updates, so the condition is ``|Inf - Inf| > tol``,
+      false after the first pass.
+    - ``e`` is tied to ``d``. Only their sum is observable: turning the
+      affine matrix by a small angle and every pose the opposite way about
+      the optical axis changes ``d - e`` and nothing else, and the polynomial
+      absorbs the scale. The original leaves that direction free, so its
+      result there is wherever the solver happens to stop; the symmetric
+      form picks the one model with no extra twist of the image axes.
+    - The residuals are the (row, col) differences rather than their
+      Euclidean length. The sum of squares is identical, but the length is
+      not differentiable at zero, which slows the solver down near the
+      optimum.
+
+    The Jacobian is numerical (central differences). Each pose affects only
+    its own image's points, so perturbing the same pose parameter of every
+    image at once yields all of their columns from one evaluation: one
+    iteration costs 2 * (6 + intrinsics) projections, however many images.
+    """
+    Xt = np.asarray(Xt, dtype=float).ravel()
+    Yt = np.asarray(Yt, dtype=float).ravel()
+    ks = [idx(i) for i in ima_proc]
+    n_img = len(ks)
+    n_pts = Xt.size
+    width, height = ocam_model.width, ocam_model.height
+
+    meas_u = np.concatenate([Xp_abs[:, 0, k] for k in ks])
+    meas_v = np.concatenate([Yp_abs[:, 0, k] for k in ks])
+    measured = np.concatenate([meas_u, meas_v])
+    valid = np.isfinite(measured)
+    board = np.vstack([Xt, Yt, np.zeros_like(Xt)])
+
+    ss0 = np.asarray(ocam_model.ss, dtype=float).ravel()
+    free_ss = np.array([i for i in range(ss0.size) if i != 1])
+    # Polynomial coefficients span ~15 orders of magnitude; solving for
+    # their ratio to the starting value (as prova3.m does) keeps every
+    # parameter of order one.
+    ss_scale = np.where(ss0[free_ss] != 0, ss0[free_ss], 1.0)
+    n_intr = 4 + free_ss.size  # xc, yc, c, d (= e), ss ratios
+
+    def unpack_intrinsics(p):
+        ss = ss0.copy()
+        ss[free_ss] = p[4:n_intr] * ss_scale
+        return p[0], p[1], p[2], p[3], p[3], ss
+
+    def residuals(p):
+        xc, yc, c, d, e, ss = unpack_intrinsics(p)
+        poses = p[n_intr:].reshape(n_img, 6)
+        pts = np.hstack([
+            rodrigues_to_matrix(pose[:3]) @ board + pose[3:, None]
+            for pose in poses
+        ])
+        x1, y1 = omni3d2pixel(ss, pts, width, height)
+        res = np.concatenate([x1 * c + y1 * d + xc, x1 * e + y1 + yc]) - measured
+        return res[valid]
+
+    # The linear steps leave d = e = 0; a model refined before is already
+    # symmetric. Anything else is projected onto the symmetric form.
+    shear = 0.5 * (ocam_model.d + ocam_model.e)
+    p0 = [ocam_model.xc, ocam_model.yc, ocam_model.c, shear]
+    p0 = np.concatenate([p0, ss0[free_ss] / ss_scale])
+    poses0 = []
+    for k in ks:
+        R = RRfin[:, :, k].copy()
+        R[:, 2] = np.cross(R[:, 0], R[:, 1])
+        poses0.append(np.concatenate([matrix_to_rodrigues(R), RRfin[:, 2, k]]))
+    p = np.concatenate([p0, np.ravel(poses0)])
+
+    # Rows of the (valid) residual vector that belong to each image.
+    img_of_row = np.concatenate([np.repeat(np.arange(n_img), n_pts)] * 2)[valid]
+
+    def jacobian(p):
+        J = np.zeros((img_of_row.size, p.size))
+        step = np.cbrt(np.finfo(float).eps) * np.maximum(np.abs(p), 1.0)
+
+        for j in range(n_intr):
+            dp = np.zeros_like(p)
+            dp[j] = step[j]
+            J[:, j] = (residuals(p + dp) - residuals(p - dp)) / (2 * step[j])
+
+        for j in range(6):
+            cols = n_intr + 6 * np.arange(n_img) + j
+            dp = np.zeros_like(p)
+            dp[cols] = step[cols]
+            diff = (residuals(p + dp) - residuals(p - dp)) / (2 * step[cols][img_of_row])
+            J[np.arange(img_of_row.size), cols[img_of_row]] = diff
+
+        J[~np.isfinite(J)] = 0.0
+        return J
+
+    r = residuals(p)
+    if not np.all(np.isfinite(r)):
+        raise RuntimeError("Refinement needs every point to reproject; some do not.")
+    cost = float(r @ r)
+    rms_before = math.sqrt(cost / r.size)
+
+    lam = 1e-3
+    iterations = 0
+    for iterations in range(1, max_iter + 1):
+        J = jacobian(p)
+        A = J.T @ J
+        g = J.T @ r
+        diag = np.maximum(np.diag(A), 1e-12)
+        improved = False
+        while lam < 1e16:
+            try:
+                delta = np.linalg.solve(A + lam * np.diag(diag), -g)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            r_new = residuals(p + delta)
+            cost_new = float(r_new @ r_new) if np.all(np.isfinite(r_new)) else np.inf
+            if cost_new < cost:
+                improved = True
+                break
+            lam *= 10.0
+        if not improved:
+            break
+        p = p + delta
+        r = r_new
+        decrease = cost - cost_new
+        cost = cost_new
+        lam = max(lam / 10.0, 1e-12)
+        if decrease <= tol * cost or np.max(np.abs(delta) / np.maximum(np.abs(p), 1.0)) <= tol:
+            break
+
+    xc, yc, c, d, e, ss = unpack_intrinsics(p)
+    model = replace(ocam_model, xc=float(xc), yc=float(yc), c=float(c),
+                    d=float(d), e=float(e), ss=ss, invpol=None)
+    RR = np.array(RRfin, dtype=float, copy=True)
+    for k, pose in zip(ks, p[n_intr:].reshape(n_img, 6)):
+        R = rodrigues_to_matrix(pose[:3])
+        RR[:, 0, k], RR[:, 1, k], RR[:, 2, k] = R[:, 0], R[:, 1], pose[3:]
+
+    return RefinementResult(model, RR, iterations, rms_before, math.sqrt(cost / r.size))
 
 
 # -----------------------------------------------------------------------------
