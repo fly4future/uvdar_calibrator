@@ -206,7 +206,7 @@ call actions from their own threads. Session state is under `session._lock`. Whe
 needed, **`consumer.handle_lock` is always taken first** (`_capture_paused`, `delete_sample`,
 `plots`) -- never call something that takes `handle_lock` while holding `_lock`, or two
 concurrent requests can deadlock. Anything that changes what a frame is detected against
-(grid count, target, mirror, topic) runs inside `_capture_paused()` and drops the samples,
+(grid count, target, topic) runs inside `_capture_paused()` and drops the samples,
 so a frame detected under the old settings cannot land after the clear. Dropping samples
 also resets `Calibrator.image_size` (a new topic may be another resolution). The solve runs
 on a background thread with capture paused; mutating actions are refused while `solving`.
@@ -286,14 +286,13 @@ configs `config/<camera>/`; don't confuse the two directories.
   pairing. `Calibrator.cal_fromcorners`'s initial guess is correctly `xc=height/2.0,
   yc=width/2.0`, not the other way around; this has been verified by tracing the pairing through
   every solver function that reads it.
-- **Mirroring the live input** (on by default: `--mirror`/`--no-mirror`, or the page's "Mirror image" switch)
-  flips the frame in `live_node.mkgray`, *before* it reaches either queue, so the preview, the
-  detection, the coverage advice and the saved model all describe the same (mirrored) view.
-  The detector labels the grid in image order, so a mirrored frame reads the board with the
-  axis that runs horizontally in that photo reversed — one of the four symmetries of the point
-  grid, which the per-image rotation `R` in the solve absorbs. A *transposed* reading would
-  not be absorbable (the 6×4 board is not a 4×6 board) and would show up as a large
-  reprojection error. `detection.mirror_horizontal` uses `cv2.flip` rather than `img[:, ::-1]`
-  on purpose: the numpy view has negative strides (which OpenCV refuses) and still aliases the
-  caller's buffer — and the live path shares one array between the preview queue, the
-  detection queue and `Sample.image`.
+- **"Mirror image" is display only** (on by default: `--mirror`/`--no-mirror`, or the page's
+  switch). uvdar runs on the image exactly as the camera driver delivers it, so frames,
+  samples, detection, the solve and the export never see the mirror: a model solved on
+  mirrored frames has its centre column at `width - 1 - col`, which puts every bearing on the
+  wrong side of the image centre (it looked like each camera turned by twice the
+  centre's offset, up to 13 deg). `CalibrationSession.render` flips the finished pixels and
+  then draws the points and the guide box at mirrored positions, so their text stays
+  readable; `snapshot` mirrors the coverage map's x and swaps left/right in the advice
+  (`_display_guide`, `swap_left_right`). Switching it keeps the samples and the model.
+  Diagnostic plots stay in sensor orientation.

@@ -527,7 +527,7 @@ def start_ros(app: WebApp, ros_args, max_dimension: Optional[int]) -> None:
         rclpy.init(args=ros_args)
         node = CalibrationSubscriberNode(
             app.session.raw_queue, app.session.preview_queue,
-            image_topic=None, max_dimension=max_dimension, mirror=app.session.mirror,
+            image_topic=None, max_dimension=max_dimension,
         )
         SpinThread(node).start()
         app.session.attach_source(node)
@@ -667,9 +667,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    ))
     g.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
                    help=(
-                       "Mirror (flip left-right) the incoming frames before they are "
-                       "shown and detected, for cameras whose driver delivers a "
-                       "mirrored image. Can be switched on the page. Default: on."
+                       "Show the camera image mirrored (flipped left-right) on the "
+                       "page, so moving the target in front of the camera feels "
+                       "natural. Display only: detection, calibration and the "
+                       "exported file always use the image as the camera delivers "
+                       "it. Can be switched on the page. Default: on."
                    ))
     g.add_argument("--sample_threshold", type=float,
                    default=coverage.DEFAULT_SAMPLE_THRESHOLD,

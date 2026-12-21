@@ -552,7 +552,6 @@ for (const radio of document.querySelectorAll('input[name="pattern"]')) {
   });
 }
 $("mirror").addEventListener("change", () => {
-  if (!confirmDrop("Switching the mirroring")) { render(state); return; }
   act("/api/settings/mirror", { mirror: $("mirror").checked });
 });
 

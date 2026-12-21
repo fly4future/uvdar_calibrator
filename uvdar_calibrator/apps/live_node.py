@@ -42,7 +42,6 @@ from rclpy.qos import qos_profile_sensor_data
 import sensor_msgs.msg
 
 from .frames import BufferQueue, DEFAULT_RATE_HZ, FrameConsumerThread
-from ..engine.detection import mirror_horizontal
 
 __all__ = [
     "BufferQueue",
@@ -80,16 +79,11 @@ class CalibrationSubscriberNode(Node):
         preview_queue: Queue,
         image_topic: Optional[str] = "image",
         max_dimension: Optional[int] = None,
-        mirror: bool = False,
     ):
         super().__init__("uvdar_cameracalibrator")
         self.raw_queue = raw_queue
         self.preview_queue = preview_queue
         self.max_dimension = int(max_dimension) if max_dimension else None
-        # Flip incoming frames left-right. Applied in mkgray(), before the
-        # frame reaches either queue, so the preview, the detection and the
-        # stored sample all describe the same view.
-        self.mirror = bool(mirror)
         self.bridge = cv_bridge.CvBridge()
         self._sub = None
         if image_topic:
@@ -119,23 +113,6 @@ class CalibrationSubscriberNode(Node):
     def resolved_topic(self) -> str:
         return self._sub.topic_name if self._sub is not None else "image"
 
-    def set_mirror(self, enabled: bool) -> None:
-        """
-        Turn the left-right flip of incoming frames on or off, at runtime.
-
-        Read by ``mkgray`` on the ROS callback thread; a bool assignment is
-        atomic under the GIL, so no lock is needed. Frames already in flight
-        keep the orientation they arrived with -- the next frame defines the
-        new one.
-        """
-        enabled = bool(enabled)
-        if enabled == self.mirror:
-            return
-        self.mirror = enabled
-        self.get_logger().info(
-            f"Incoming frames are now {'mirrored' if enabled else 'not mirrored'}"
-        )
-
     def _on_image(self, msg: sensor_msgs.msg.Image) -> None:
         try:
             gray = self.mkgray(msg)
@@ -159,9 +136,9 @@ class CalibrationSubscriberNode(Node):
         is preserved) so the longer side doesn't exceed it, reducing
         detection cost on high-resolution cameras.
 
-        If ``mirror`` is set, the frame is flipped left-right before it is
-        returned, so a driver that delivers a mirrored image is handled the
-        same way everywhere downstream.
+        Frames are never mirrored here: the calibration must describe the
+        image exactly as the camera driver delivers it to uvdar. Mirroring
+        is only applied to what the page shows (see CalibrationSession).
         """
         # as cv_bridge automatically scales, we need to remove that behavior
         if self.bridge.encoding_to_dtype_with_channels(msg.encoding)[0] in ["uint16", "int16"]:
@@ -186,13 +163,6 @@ class CalibrationSubscriberNode(Node):
                 scale = self.max_dimension / float(longest)
                 new_size = (max(1, round(width * scale)), max(1, round(height * scale)))
                 gray = cv2.resize(gray, new_size, interpolation=cv2.INTER_AREA)
-
-        if self.mirror:
-            # Flip before the frame reaches the queues: the preview, the
-            # detection and the stored sample must all describe the same
-            # view, and a uniform resize commutes with the flip, so doing
-            # it last is cheapest.
-            gray = mirror_horizontal(gray)
 
         return gray
 

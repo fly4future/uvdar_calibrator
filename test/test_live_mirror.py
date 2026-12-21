@@ -1,14 +1,14 @@
-"""Check that the live node really flips the frames it hands on.
+"""Check that the live node hands on frames exactly as the driver delivers them.
 
-The engine-side checks live in ``test/test_mirror.py``; this one drives the
-actual ROS node, because the flip has to happen in ``mkgray`` -- before the
-frame reaches the preview queue, the detection queue and ``Sample.image``,
-which all share one array.
+"Mirror image" is display only (see ``test/test_mirror.py``): uvdar runs on the
+driver's image, so the frames that reach detection and the solve must never be
+flipped. This drives the actual ROS node.
 
 Run: PYTHONPATH=.:$PYTHONPATH python test/test_live_mirror.py
 """
 
 from pathlib import Path
+import inspect
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,38 +34,22 @@ def _image_msg(array: np.ndarray) -> sensor_msgs.msg.Image:
     return msg
 
 
-def _asymmetric_frame() -> np.ndarray:
-    """A frame whose left edge is bright and whose right edge is dark."""
-    frame = np.zeros((4, 6), dtype=np.uint8)
-    frame[:, 0] = 255
-    return frame
+def test_live_node_never_flips_frames():
+    """The node has no mirror switch and keeps the frame's orientation."""
+    params = inspect.signature(CalibrationSubscriberNode.__init__).parameters
+    assert "mirror" not in params, "the live node can still mirror frames"
+    assert not hasattr(CalibrationSubscriberNode, "set_mirror")
 
-
-def test_mirror_flag_flips_incoming_frames():
-    """--mirror flips the frames, and the switch can be flipped at runtime."""
     rclpy.init()
     node = None
     try:
         node = CalibrationSubscriberNode(
             BufferQueue(maxsize=1), BufferQueue(maxsize=1), image_topic="image",
-            mirror=True,
         )
-        frame = _asymmetric_frame()
-
-        mirrored = node.mkgray(_image_msg(frame))
-        assert mirrored.shape == frame.shape, mirrored.shape
-        assert mirrored[0][-1] == 255, "the frame was not mirrored"
-        assert mirrored[0][0] == 0, "the frame was not mirrored"
-
-        # The same node, with the switch turned off again.
-        node.set_mirror(False)
-        plain = node.mkgray(_image_msg(frame))
-        assert plain[0][0] == 255, "the frame was mirrored when it should not be"
-        assert plain[0][-1] == 0
-
-        # And back on -- the switch is not one-shot.
-        node.set_mirror(True)
-        assert node.mkgray(_image_msg(frame))[0][-1] == 255
+        frame = np.zeros((4, 6), dtype=np.uint8)
+        frame[:, 0] = 255
+        gray = node.mkgray(_image_msg(frame))
+        assert np.array_equal(gray, frame), "the frame was changed"
     finally:
         if node is not None:
             node.destroy_node()
@@ -73,9 +57,9 @@ def test_mirror_flag_flips_incoming_frames():
             rclpy.shutdown()
         except Exception:
             pass
-    print("ok: the live node flips the incoming frames on demand")
+    print("ok: the live node hands on the frames as delivered")
 
 
 if __name__ == "__main__":
-    test_mirror_flag_flips_incoming_frames()
+    test_live_node_never_flips_frames()
     print("all checks passed")

@@ -32,14 +32,8 @@ IMAGE_DIR = Path(__file__).resolve().parents[1] / "example_images"
 class _Source:
     """Stands in for the ROS subscriber node."""
 
-    def __init__(self):
-        self.mirror = None
-
     def subscribe(self, topic):
         return topic if topic.startswith("/") else "/" + topic
-
-    def set_mirror(self, mirrored):
-        self.mirror = mirrored
 
     def unsubscribe(self):
         pass
@@ -49,7 +43,6 @@ class _Server:
     def __init__(self, output_dir):
         args = web_app.build_arg_parser().parse_args([
             "--output_dir", output_dir, "--rate_hz", "0", "--min_db_size", "10",
-            "--no-mirror",
         ])
         self.session = web_app.build_session(args)
         self.app = web_app.WebApp(self.session, cameras=None, stream_fps=20)
@@ -181,6 +174,15 @@ def test_web_app_flow():
             assert cal["error"] is None and cal["calibrated"], cal
             assert cal["summary"]["avg_err"] < 1.0, cal["summary"]
             assert state["capture"]["running"] is False, "capture kept running during the solve"
+
+            # The mirror is display only: switching it keeps samples and model.
+            status, data = server.post("/api/settings/mirror", {"mirror": False})
+            assert status == 200, data
+            _status, state = server.get_json("/api/state")
+            assert state["capture"]["accepted"] == n - 1, state["capture"]
+            assert state["calibration"]["calibrated"], "the mirror dropped the calibration"
+            status, data = server.post("/api/settings/mirror", {"mirror": True})
+            assert status == 200, data
 
             status, data = server.post("/api/view", {"forward_view": True})
             assert status == 200, data

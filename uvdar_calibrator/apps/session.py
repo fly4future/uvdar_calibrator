@@ -93,6 +93,16 @@ def default_export_name(camera_id: str) -> str:
     return f"calib_results_{camera_id}.txt" if camera_id else "calib_results.txt"
 
 
+_LEFT_RIGHT = re.compile(r"\b(left|right|Left|Right|LEFT|RIGHT)\b")
+_SWAP = {"left": "right", "right": "left", "Left": "Right", "Right": "Left",
+         "LEFT": "RIGHT", "RIGHT": "LEFT"}
+
+
+def swap_left_right(text: str) -> str:
+    """Advice about the image's left and right, for a mirrored display."""
+    return _LEFT_RIGHT.sub(lambda m: _SWAP[m.group(1)], text or "")
+
+
 def guide_box_rect(
     guide: dict,
     image_size: Tuple[int, int],
@@ -184,6 +194,10 @@ class CalibrationSession:
         self.calibrator = calibrator
         self.output_dir = Path(output_dir)
         self.camera_id = camera_id or ""
+        #: Show the page mirrored. Display only: frames, samples, detection,
+        #: the solve and the export always keep the driver's orientation, which
+        #: is what uvdar sees -- a mirrored model would put every bearing on the
+        #: wrong side of the image centre.
         self.mirror = bool(mirror)
         self.stream_max_width = int(stream_max_width) if stream_max_width else None
         self.jpeg_quality = int(jpeg_quality)
@@ -198,8 +212,8 @@ class CalibrationSession:
         # Nothing to capture until a camera (or topic) is chosen.
         self.consumer.capturing.clear()
 
-        #: The frame producer: ``subscribe(topic) -> resolved topic`` and
-        #: ``set_mirror(bool)``. The ROS node, attached once rclpy is up.
+        #: The frame producer: ``subscribe(topic) -> resolved topic``. The ROS
+        #: node, attached once rclpy is up.
         self.source = None
         self.topic = ""
 
@@ -275,7 +289,6 @@ class CalibrationSession:
         """Hand over the frame producer; resubscribes to the current topic."""
         with self._lock:
             self.source = source
-            source.set_mirror(self.mirror)
             if self.topic:
                 self.topic = source.subscribe(self.topic)
 
@@ -578,26 +591,11 @@ class CalibrationSession:
         return f"Detecting a {label}: capture a new set."
 
     def set_mirror(self, mirrored: bool) -> str:
-        """
-        Switch the frame orientation with no frame of the old one left over.
-
-        A frame converted before the switch could otherwise still be accepted
-        afterwards and mix two orientations in a single solve.
-        """
-        mirrored = bool(mirrored)
-        if mirrored == self.mirror:
-            return "Orientation unchanged."
-        with self._capture_paused():
-            with self._lock:
-                self._require_not_solving()
-                self.mirror = mirrored
-                if self.source is not None:
-                    self.source.set_mirror(mirrored)
-                self._discard_samples(
-                    f"mirror {'on' if mirrored else 'off'}",
-                    "captured in the other orientation",
-                )
-        return f"Incoming frames are {'mirrored' if mirrored else 'not mirrored'}."
+        """Show the image mirrored or not. Display only, so the samples stay."""
+        with self._lock:
+            self.mirror = bool(mirrored)
+        self._bump_view()
+        return f"The image is shown {'mirrored' if mirrored else 'as the camera delivers it'}."
 
     def delete_sample(self, index: Optional[int] = None) -> str:
         """
@@ -707,6 +705,12 @@ class CalibrationSession:
             "text": guide["text"],
         }
 
+    def _display_guide(self, guide):
+        """The guide as the page shows it: mirrored along with the image."""
+        if guide is None or not self.mirror:
+            return guide
+        return dict(guide, x=1.0 - guide["x"], text=swap_left_right(guide["text"]))
+
     # ------------------------------------------------------------------
     # Rendering
     # ------------------------------------------------------------------
@@ -742,7 +746,10 @@ class CalibrationSession:
         """The BGR image the browser shows right now."""
         with self._lock:
             cal = self.calibrator
-            guide = self._coverage_guide()
+            # Mirrored with the image; the usable region is centred, so
+            # mirroring the guide's normalized x is all it takes.
+            guide = self._display_guide(self._coverage_guide())
+            mirror = self.mirror
             valid_region = cal.valid_region_px()
             forward = self.forward_view and self._has_model()
             if self.view_mode == VIEW_SAMPLE and cal.db:
@@ -759,18 +766,28 @@ class CalibrationSession:
             preview = cv2.cvtColor(image.astype(np.uint8), cv2.COLOR_GRAY2BGR)
         else:
             preview = image.copy()
-        if corners is not None and maps is None:
+        if maps is not None:
             # Point labels are in raw-image coordinates; the remap would
             # smear them, so the forward view shows the bare image.
-            self._draw_corners(preview, corners)
-        if maps is not None:
             preview = cv2.remap(
                 preview, maps[0], maps[1], interpolation=cv2.INTER_LINEAR,
                 borderMode=cv2.BORDER_CONSTANT, borderValue=0,
             )
-        elif guide is not None:
-            # Guidance is drawn in raw sensor coordinates; the forward view's
-            # remap would put the box somewhere the board isn't.
+        # Mirroring is for the eye only: flip the pixels, then draw the
+        # overlays at mirrored positions so their text stays readable.
+        if mirror:
+            preview = cv2.flip(preview, 1)
+        if corners is not None and maps is None:
+            if mirror:
+                corners = np.column_stack([
+                    np.asarray(corners, dtype=float)[:, 0],
+                    preview.shape[1] - 1 - np.asarray(corners, dtype=float)[:, 1],
+                ])
+            self._draw_corners(preview, corners)
+        if maps is None and guide is not None:
+            # The box is placed in sensor coordinates (mirrored with the image
+            # above); the forward view's remap would put it somewhere the board
+            # isn't.
             preview = self._draw_guide(preview, guide, valid_region)
 
         if self.stream_max_width and preview.shape[1] > self.stream_max_width:
@@ -1037,7 +1054,7 @@ class CalibrationSession:
                 cal.db_params(), cal.param_ranges, cal.min_db_size,
             )
             n = len(cal.db)
-            guide = self._coverage_guide()
+            guide = self._display_guide(self._coverage_guide())
             verdict, action, detail = readiness_text(
                 goodenough, progress, n, cal.min_db_size, guide,
             )
@@ -1098,7 +1115,8 @@ class CalibrationSession:
                     ],
                 },
                 "samples": [
-                    {"x": float(s.params[0]), "y": float(s.params[1]),
+                    {"x": float(1.0 - s.params[0] if self.mirror else s.params[0]),
+                     "y": float(s.params[1]),
                      "size": float(s.params[2]), "skew": float(s.params[3])}
                     for s in cal.db
                 ],

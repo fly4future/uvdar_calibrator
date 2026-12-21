@@ -8,13 +8,19 @@ The result is a `calib_results.txt` in OCamCalib's text format.
     <img alt="UV LED grid pattern, illuminated" src=".fig/led_grid_on.jpeg" width="400" />
 </p>
 
-- [Quick start](#quick-start)
-- [The calibration target](#the-calibration-target)
-- [Capturing a good set of views](#capturing-a-good-set-of-views)
-- [The calibration page](#the-calibration-page)
-- [Checking the result](#checking-the-result)
-- [Running in Docker](#running-in-docker)
-- [Development](#development)
+- [UVDAR Calibrator](#uvdar-calibrator)
+  - [Quick start](#quick-start)
+  - [The calibration target](#the-calibration-target)
+  - [Capturing a good set of views](#capturing-a-good-set-of-views)
+  - [The calibration page](#the-calibration-page)
+  - [Checking the result](#checking-the-result)
+    - [Reprojection error](#reprojection-error)
+    - [Forward view](#forward-view)
+    - [Diagnostic plots](#diagnostic-plots)
+  - [Running in Docker](#running-in-docker)
+  - [Development](#development)
+    - [Images](#images)
+    - [Adding support for another camera](#adding-support-for-another-camera)
 
 ## Quick start
 
@@ -99,9 +105,8 @@ From top to bottom:
   field. Changing the number of squares drops the samples collected so far (they belong
   to another grid); changing only the spacing keeps them. **UV LEDs** or
   **Checkerboard** (a printed checkerboard whose inner corners match the grid size: a
-  6 x 4 grid is a checkerboard of 7 x 5 squares). **Mirror image** (on by default) flips
-  the camera image left-right, for drivers that deliver a mirrored image. Switching the
-  target or the mirroring drops the samples. **Start/Pause capture** stops collecting;
+  6 x 4 grid is a checkerboard of 7 x 5 squares). **Mirror image** (on by default) shows the camera image flipped left-right, so moving the target in front of the camera feels natural. It changes only what the page shows: detection, the calibration and the exported file always use the image as the camera driver delivers it, which is what UVDAR sees. Switching the target drops the samples.
+  **Start/Pause capture** stops collecting;
   capture also pauses while calibrating.
 - **Live image** with the detected LEDs numbered and the **PUT LED GRID HERE** guide.
   **Prev / Next** (or the arrow keys, or a click on a dot in the coverage map) browse
