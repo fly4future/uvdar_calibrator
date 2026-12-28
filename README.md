@@ -29,7 +29,7 @@ Run this on the robot (over SSH is fine; no monitor or keyboard needed):
 ```bash
 mkdir -p calibration_output     # the result is saved here
 
-docker run -d --rm --name uvdar_calibrator --network host --privileged \
+docker run -d --rm --pull always --name uvdar_calibrator --network host --privileged \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v /dev:/dev \
   -v "$PWD/calibration_output:/calibration_output" \
   ghcr.io/fly4future/uvdar_calibrator:latest
@@ -191,6 +191,9 @@ page, or stopping the container, ends everything.
 
 What the `docker run` flags in the [quick start](#quick-start) are for:
 
+- `--pull always`: downloads the newest image if there is one. Without it, Docker keeps
+  using the image it already has, even if that one is outdated. It needs internet access, so
+  leave it out when the robot is offline.
 - `--network host`: serves the page on the robot's port 8080, reaches network cameras
   (Basler) and makes the ROS topics visible from the host.
 - `--privileged` and `-v /dev:/dev`: access to the camera devices (USB, video4linux,
