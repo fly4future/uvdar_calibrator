@@ -1022,7 +1022,10 @@ class CalibrationSession:
                 raise SessionError("Run CALIBRATE first.")
             self.output_dir.mkdir(parents=True, exist_ok=True)
             try:
-                saved = self.calibrator.export_txt(path=str(self.output_dir / name))
+                saved = self.calibrator.export_txt(
+                    path=str(self.output_dir / name),
+                    camera=f"{self.camera_id or 'unknown'}",
+                )
             except Exception as exc:  # noqa: BLE001 - surface any write error
                 raise SessionError(f"Export failed: {exc}") from exc
             if saved is None:

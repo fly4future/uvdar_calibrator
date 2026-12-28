@@ -213,6 +213,9 @@ def test_web_app_flow():
             assert (Path(tmp) / "rig_a.txt").is_file()
             status, ctype, text = server.request("GET", "/files/rig_a.txt")
             assert status == 200 and b"#polynomial coefficients" in text, text[:200]
+            lines = [line for line in text.decode().splitlines() if line]
+            assert sum(not line.startswith("#") for line in lines) == 5, text
+            assert f"#samples: {n - 1} " in text.decode(), text  # one was deleted
             status, _ctype, _text = server.request("GET", "/files/..%2Fetc%2Fpasswd")
             assert status == 400
             print(

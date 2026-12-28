@@ -1354,12 +1354,15 @@ def export_data(
     ocam_model: OCamModel,
     output_dir: str = ".",
     path: Optional[str] = None,
+    info: Sequence[str] = (),
 ) -> Path:
     """
     Write the OCamCalib text results and return the path written.
 
     ``path`` names the file outright (the GUI asks the user for it); otherwise
-    the name stays ``calib_results.txt`` under ``output_dir``.
+    the name stays ``calib_results.txt`` under ``output_dir``. ``info`` lines
+    go last, as comments: readers that expect OCamCalib's fixed line order
+    have everything they need by then.
     """
     if ocam_model.invpol is None:
         radius = math.sqrt(
@@ -1401,6 +1404,12 @@ def export_data(
 
         fid.write('#image size: "height" and "width"\n\n')
         fid.write(f"{ocam_model.height:d} {ocam_model.width:d}\n\n")
+
+        if info:
+            fid.write("#calibration info, for diagnostics only\n\n")
+            for line in info:
+                # One comment per entry, whatever the text contains
+                fid.write(f"#{' '.join(line.split())}\n")
 
     print(f"Exported {out_path}")
     return out_path.resolve()

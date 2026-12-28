@@ -94,4 +94,8 @@ COPY . /ros2_ws/src/uvdar_calibrator
 RUN . /opt/ros/${ROS_DISTRO}/setup.sh && colcon build --symlink-install
 WORKDIR /ros2_ws/src/uvdar_calibrator
 EXPOSE 8080
+# Written into the exported calibrations. The publishing workflow sets them
+ARG VERSION=""
+ARG COMMIT=""
+ENV UVDAR_CALIBRATOR_VERSION=${VERSION} UVDAR_CALIBRATOR_COMMIT=${COMMIT}
 CMD ["/ros2_ws/src/uvdar_calibrator/config/start.sh"]

@@ -18,6 +18,8 @@ typically lower than the number of successfully-detected images.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -151,6 +153,7 @@ class Calibrator:
         self.reprojection_err: Optional[np.ndarray] = None
         self.reprojection_stderr: Optional[np.ndarray] = None
         self.reprojection_mse: Optional[float] = None
+        self.solve_info: List[str] = []
 
     @property
     def board(self) -> LedGridBoard:
@@ -466,6 +469,7 @@ class Calibrator:
         print("ss =")
         print(model.ss)
 
+        refinement = "off"
         if self.refine:
             print("\nStep 6: Nonlinear refinement of poses and intrinsics")
             try:
@@ -473,8 +477,10 @@ class Calibrator:
                     model, RRfin, self.Xt, self.Yt, Xp_abs, Yp_abs, ima_proc
                 )
             except (RuntimeError, np.linalg.LinAlgError) as exc:
+                refinement = f"FAILED ({exc})"
                 print(f"Refinement skipped ({exc}); keeping the linear solution.")
             else:
+                refinement = "ok"
                 print(
                     f"{refined.iterations} iteration(s), RMS residual "
                     f"{refined.rms_before:.4f} -> {refined.rms_after:.4f} px"
@@ -491,6 +497,7 @@ class Calibrator:
         self.reprojection_err = err
         self.reprojection_stderr = stderr
         self.reprojection_mse = float(mse)
+        self.solve_info = self._describe_solve(refinement)
         self.calibrated = True
 
         return model
@@ -498,6 +505,32 @@ class Calibrator:
     # ------------------------------------------------------------------
     # Reporting / persistence
     # ------------------------------------------------------------------
+
+    def _describe_solve(self, refinement: str) -> List[str]:
+        """
+        Summarize the solve that just finished, for the exported file.
+
+        Taken at solve time, since the samples can change before the export.
+        """
+        board = self.board
+        ready, progress = coverage.compute_goodenough(
+            self.db_params(), self.param_ranges, self.min_db_size
+        )
+        covered = ", ".join(f"{name} {100 * p:.0f} %" for name, _, _, p in progress)
+        model = self.last_ocam_model
+        points = np.vstack([s.corners for s in self.db])
+        furthest = np.max(np.hypot(points[:, 0] - model.xc, points[:, 1] - model.yc))
+        return [
+            f"date: {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+            f"target: {self.pattern}, {board.n_sq_x}x{board.n_sq_y} squares, "
+            f"{board.spacing_mm:g} mm",
+            f"samples: {len(self.db)} (ready: {'yes' if ready else 'no'})",
+            f"coverage: {covered}",
+            f"reprojection error: mean {np.nanmean(self.reprojection_err):.3f} px, "
+            f"worst sample {np.nanmax(self.reprojection_err):.3f} px",
+            f"furthest point from center: {furthest:.0f} px",
+            f"refinement: {refinement}, order {self.taylor_order}",
+        ]
 
     def report(self) -> str:
         """
@@ -527,13 +560,27 @@ class Calibrator:
         return "\n".join(lines)
 
     def export_txt(
-        self, output_dir: str = ".", path: Optional[str] = None
+        self, output_dir: str = ".", path: Optional[str] = None, camera: str = ""
     ) -> Optional[Path]:
-        """Export the OCamCalib text results; return where they landed."""
+        """
+        Export the OCamCalib text results; return where they landed.
+
+        ``camera`` says which camera it was, for the info at the end of the file.
+        """
         if not self.calibrated:
             print("\nNo calibration data available. You must first calibrate your camera.\n")
             return None
 
-        written = export_data(self.last_ocam_model, output_dir=output_dir, path=path)
+        # Set in the published Docker image, see the Dockerfile
+        version = os.environ.get("UVDAR_CALIBRATOR_VERSION") or "dev"
+        commit = os.environ.get("UVDAR_CALIBRATOR_COMMIT") or "unknown"
+        info = [
+            f"calibrator: {version} ({commit[:7]})",
+            f"camera: {camera or 'unknown'}",
+            *self.solve_info,
+        ]
+        written = export_data(
+            self.last_ocam_model, output_dir=output_dir, path=path, info=info
+        )
         print("done")
         return written
